@@ -902,6 +902,16 @@ public class KoraMediaPlaybackService extends Service {
         if (sActiveService == this) {
             sActiveService = null;
         }
+        synchronized (SESSION_LOCK) {
+            boolean playerActiveInUi =
+                !OBSERVERS.isEmpty() && sMediaPlayer != null && !sMediaPlayer.isReleased();
+            if (!playerActiveInUi && sSubtitleEngine != null) {
+                try {
+                    sSubtitleEngine.shutdownOnPlayerExit();
+                } catch (Throwable ignored) {}
+                sSubtitleEngine = null;
+            }
+        }
         if (mediaSession != null) {
             try {
                 mediaSession.setActive(false);
