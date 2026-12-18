@@ -17,6 +17,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.text.TextPaint;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.GestureDetector;
@@ -161,8 +162,13 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
 
     // Chrome controls
     private LinearLayout topChromeBar;
+    private ImageButton backBtn;
+    private ImageButton extPlayerBtn;
     private TextView titleText;
+    private DistributedChipRow topAudioChipsSlot;
+    private DistributedChipRow topVideoActionsRow;
     private TextView trackCountBadge;
+    private TextView tracksBtn;
     private TextView rotateChip;
     private TextView subToggleChip;
     private TextView bgToggleChip;
@@ -171,8 +177,8 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
 
     private LinearLayout bottomChromeBar;
     private LinearLayout bottomControlsContainer;
-    private LinearLayout bottomPrimaryRow;
-    private LinearLayout bottomVideoRow;
+    private DistributedChipRow bottomPrimaryRow;
+    private DistributedChipRow bottomVideoRow;
     private TextView elapsedTimeText;
     private TextView totalTimeText;
     private SeekBar timelineSeekBar;
@@ -206,6 +212,8 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
     private int safeInsetTop = 0;
     private int safeInsetRight = 0;
     private int safeInsetBottom = 0;
+    private int gestureSideInset = 0;
+    private boolean windowInsetsApplied = false;
 
     // Cumulative double-tap state
     private int cumulativeLeftTapSec = 0;
@@ -909,19 +917,23 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
 
     private void setupWindowInsetsHandling() {
         ViewCompat.setOnApplyWindowInsetsListener(rootContainer, (view, windowInsets) -> {
-            Insets visibleInsets = windowInsets.getInsets(
-                WindowInsetsCompat.Type.systemBars()
-                    | WindowInsetsCompat.Type.displayCutout()
-                    | WindowInsetsCompat.Type.systemGestures()
+            Insets visibleSysBars = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars());
+            Insets persistentSysBars = windowInsets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.systemBars());
+            Insets cutoutInsets = windowInsets.getInsets(WindowInsetsCompat.Type.displayCutout());
+            Insets gestureInsets = windowInsets.getInsets(WindowInsetsCompat.Type.systemGestures());
+
+            // Top inset uses strictly max(systemBars.top, displayCutout.top) without systemGestures inflation
+            safeInsetTop = Math.max(Math.max(visibleSysBars.top, persistentSysBars.top), cutoutInsets.top);
+            // Side insets use systemBars/displayCutout so top/bottom controls align cleanly to screen edges
+            safeInsetLeft = Math.max(Math.max(visibleSysBars.left, persistentSysBars.left), cutoutInsets.left);
+            safeInsetRight = Math.max(Math.max(visibleSysBars.right, persistentSysBars.right), cutoutInsets.right);
+            gestureSideInset = Math.max(gestureInsets.left, gestureInsets.right);
+            // Bottom inset preserves systemBars, displayCutout, and gesture/Samsung Wallet clearance
+            safeInsetBottom = Math.max(
+                Math.max(visibleSysBars.bottom, persistentSysBars.bottom),
+                Math.max(cutoutInsets.bottom, gestureInsets.bottom)
             );
-            Insets persistentInsets = windowInsets.getInsetsIgnoringVisibility(
-                WindowInsetsCompat.Type.systemBars()
-                    | WindowInsetsCompat.Type.displayCutout()
-            );
-            safeInsetLeft = Math.max(visibleInsets.left, persistentInsets.left);
-            safeInsetTop = Math.max(visibleInsets.top, persistentInsets.top);
-            safeInsetRight = Math.max(visibleInsets.right, persistentInsets.right);
-            safeInsetBottom = Math.max(visibleInsets.bottom, persistentInsets.bottom);
+            windowInsetsApplied = true;
             applySafeChromeInsets();
             return windowInsets;
         });
@@ -931,34 +943,46 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
 
     private void applySafeChromeInsets() {
         boolean isPortrait = getResources().getConfiguration().orientation == Configuration.ORIENTATION_PORTRAIT;
-        int topPad = Math.max(safeInsetTop, dp(isPortrait ? 32 : 12)) + dp(isPortrait ? 16 : 8);
+        int screenWidthDp = getScreenWidthDp();
+        int topBreath = dp(6);
+        int topPad = windowInsetsApplied
+            ? (safeInsetTop + topBreath)
+            : (dp(isPortrait ? 28 : 8) + topBreath);
         int bottomPad = Math.max(safeInsetBottom, dp(isPortrait ? 40 : 14)) + dp(isPortrait ? 24 : 12);
-        int leftPad = Math.max(safeInsetLeft, dp(isPortrait ? 12 : 20)) + dp(4);
-        int rightPad = Math.max(safeInsetRight, dp(isPortrait ? 12 : 20)) + dp(4);
 
-        topEdgeGuardPx = topPad + dp(8);
+        int bottomBaseH = dp(isPortrait ? 16 : 20);
+        int bottomLeftPad = safeInsetLeft > 0 ? Math.max(safeInsetLeft + dp(4), bottomBaseH) : bottomBaseH;
+        int bottomRightPad = safeInsetRight > 0 ? Math.max(safeInsetRight + dp(4), bottomBaseH) : bottomBaseH;
+
+        int topBaseH = isAudioMode
+            ? dp(isPortrait ? (screenWidthDp >= 400 ? 14 : 12) : 16)
+            : bottomBaseH;
+        int topLeftPad = safeInsetLeft > 0 ? Math.max(safeInsetLeft + dp(4), topBaseH) : topBaseH;
+        int topRightPad = safeInsetRight > 0 ? Math.max(safeInsetRight + dp(4), topBaseH) : topBaseH;
+
+        topEdgeGuardPx = Math.max(dp(32), topPad + dp(8));
         bottomEdgeGuardPx = bottomPad + dp(12);
-        sideEdgeGuardPx = Math.max(dp(24), Math.max(safeInsetLeft, safeInsetRight) + dp(8));
+        sideEdgeGuardPx = Math.max(dp(24), Math.max(Math.max(safeInsetLeft, safeInsetRight), gestureSideInset) + dp(8));
 
         if (topChromeBar != null) {
-            topChromeBar.setPadding(leftPad, topPad, rightPad, dp(12));
+            topChromeBar.setPadding(topLeftPad, topPad, topRightPad, dp(10));
         }
         if (bottomChromeBar != null) {
-            bottomChromeBar.setPadding(leftPad, dp(14), rightPad, bottomPad);
+            bottomChromeBar.setPadding(bottomLeftPad, dp(12), bottomRightPad, bottomPad);
         }
         if (topBadgesCol != null && topBadgesCol.getLayoutParams() instanceof FrameLayout.LayoutParams) {
             FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) topBadgesCol.getLayoutParams();
-            lp.topMargin = topPad + dp(isPortrait ? 108 : 102);
+            lp.topMargin = topPad + dp(isAudioMode ? 52 : 98);
             topBadgesCol.setLayoutParams(lp);
         }
         if (koSubtitleView != null && koSubtitleView.getLayoutParams() instanceof FrameLayout.LayoutParams) {
             FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) koSubtitleView.getLayoutParams();
-            lp.setMargins(leftPad + dp(12), 0, rightPad + dp(12), dp(subtitleBottomMarginDp) + bottomPad + dp(isPortrait ? 64 : 40));
+            lp.setMargins(bottomLeftPad + dp(12), 0, bottomRightPad + dp(12), dp(subtitleBottomMarginDp) + bottomPad + dp(isPortrait ? 64 : 40));
             koSubtitleView.setLayoutParams(lp);
         }
         if (lockUnlockFloatingBtn != null && lockUnlockFloatingBtn.getLayoutParams() instanceof FrameLayout.LayoutParams) {
             FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) lockUnlockFloatingBtn.getLayoutParams();
-            lp.leftMargin = leftPad + dp(4);
+            lp.leftMargin = bottomLeftPad + dp(4);
             lockUnlockFloatingBtn.setLayoutParams(lp);
         }
     }
@@ -1006,69 +1030,121 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
     private void buildTopChromeBar() {
         topChromeBar = new LinearLayout(this);
         topChromeBar.setOrientation(LinearLayout.VERTICAL);
-        topChromeBar.setPadding(dp(16), dp(24), dp(16), dp(12));
+        topChromeBar.setPadding(dp(16), dp(12), dp(16), dp(10));
         topChromeBar.setBackground(new GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
             new int[] { Color.parseColor("#E007090E"), Color.TRANSPARENT }
         ));
 
-        // Row 1: Close icon button, Track title, External player icon button
+        // Row 1: Close icon button + (Audio: 3 distributed chips | Video: Track title) + External player icon button
         LinearLayout titleRow = new LinearLayout(this);
         titleRow.setOrientation(LinearLayout.HORIZONTAL);
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        ImageButton backBtn = makeBarIconButton(R.drawable.ic_player_close, "닫기");
+        backBtn = makeBarIconButton(R.drawable.ic_player_close, "닫기");
         backBtn.setOnClickListener(v -> exitPlayerCleanly());
-        titleRow.addView(backBtn, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        titleRow.addView(backBtn, new LinearLayout.LayoutParams(dp(42), dp(42)));
 
         titleText = new TextView(this);
         titleText.setTextColor(Color.WHITE);
         titleText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         titleText.setTypeface(Typeface.DEFAULT_BOLD);
         titleText.setSingleLine(true);
+        titleText.setMaxLines(1);
         titleText.setEllipsize(TextUtils.TruncateAt.END);
-        titleText.setPadding(dp(8), 0, dp(8), 0);
+        titleText.setPadding(dp(10), 0, dp(10), 0);
         LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         titleRow.addView(titleText, titleLp);
 
-        ImageButton extPlayerBtn = makeBarIconButton(R.drawable.ic_player_external, "외부 재생");
+        topAudioChipsSlot = new DistributedChipRow(this, true);
+        topAudioChipsSlot.configure(
+            dp(40),
+            11.5f, dp(9), dp(4), dp(6),
+            11.0f, dp(6), dp(3), dp(4),
+            10.5f, dp(4), dp(3), dp(4)
+        );
+        topAudioChipsSlot.setVisibility(View.GONE);
+        LinearLayout.LayoutParams audioSlotLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        titleRow.addView(topAudioChipsSlot, audioSlotLp);
+
+        extPlayerBtn = makeBarIconButton(R.drawable.ic_player_external, "외부 재생");
         extPlayerBtn.setOnClickListener(v -> openCurrentInExternalPlayer());
-        titleRow.addView(extPlayerBtn, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        titleRow.addView(extPlayerBtn, new LinearLayout.LayoutParams(dp(42), dp(42)));
 
         topChromeBar.addView(titleRow, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ));
 
-        // Row 2: Queue, Background Play, Audio/Subtitle Tracks (fits portrait width cleanly without clipping)
-        LinearLayout actionsRow = new LinearLayout(this);
-        actionsRow.setOrientation(LinearLayout.HORIZONTAL);
-        actionsRow.setGravity(Gravity.CENTER);
+        // Row 2 (Video mode): Queue, Background Play, Tracks distributed across full bar width
+        topVideoActionsRow = new DistributedChipRow(this, false);
+        topVideoActionsRow.configure(
+            dp(42),
+            12.0f, dp(12), dp(6), dp(10),
+            11.5f, dp(8), dp(4), dp(6),
+            10.5f, dp(5), dp(3), dp(4)
+        );
 
         trackCountBadge = makeIconChipButton(R.drawable.ic_player_playlist, "목록 1/1", false);
         trackCountBadge.setOnClickListener(v -> showQueuePickerDialog());
-        addChipWithGap(actionsRow, trackCountBadge);
+        topVideoActionsRow.addView(trackCountBadge);
 
         bgToggleChip = makeIconChipButton(R.drawable.ic_player_headphones, "백그라운드", false);
         bgToggleChip.setOnClickListener(v -> toggleBackgroundPlay());
-        addChipWithGap(actionsRow, bgToggleChip);
+        topVideoActionsRow.addView(bgToggleChip);
 
-        TextView tracksBtn = makeIconChipButton(R.drawable.ic_player_tracks, "트랙", false);
+        tracksBtn = makeIconChipButton(R.drawable.ic_player_tracks, "트랙", false);
         tracksBtn.setOnClickListener(v -> showAudioSpuTrackDialog());
-        addChipWithGap(actionsRow, tracksBtn);
+        topVideoActionsRow.addView(tracksBtn);
 
         LinearLayout.LayoutParams actionsRowLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         );
-        actionsRowLp.topMargin = dp(6);
-        topChromeBar.addView(actionsRow, actionsRowLp);
+        actionsRowLp.topMargin = dp(8);
+        topChromeBar.addView(topVideoActionsRow, actionsRowLp);
 
         rootContainer.addView(topChromeBar, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.TOP
         ));
+        syncTopChromeLayout();
+    }
+
+    private void syncTopChromeLayout() {
+        if (topAudioChipsSlot == null || topVideoActionsRow == null || titleText == null) return;
+        boolean isPortrait = getResources().getConfiguration().orientation == Configuration.ORIENTATION_PORTRAIT;
+        int screenWidthDp = getScreenWidthDp();
+        int btnSizePx = dp((isAudioMode && isPortrait && screenWidthDp < 380) ? 40 : 42);
+        updateSquareButtonSize(backBtn, btnSizePx);
+        updateSquareButtonSize(extPlayerBtn, btnSizePx);
+
+        DistributedChipRow targetRow = isAudioMode ? topAudioChipsSlot : topVideoActionsRow;
+        reparentChipToRow(trackCountBadge, targetRow);
+        reparentChipToRow(bgToggleChip, targetRow);
+        reparentChipToRow(tracksBtn, targetRow);
+
+        int topIconDp = isAudioMode ? 14 : 15;
+        setTextViewStartIcon(trackCountBadge, R.drawable.ic_player_playlist, topIconDp, COLOR_ICON_DEFAULT);
+        boolean bgOn = KoraMediaPlaybackService.isBackgroundPlayEnabled();
+        setTextViewStartIcon(bgToggleChip, R.drawable.ic_player_headphones, topIconDp, bgOn ? COLOR_ICON_ACTIVE_GREEN : COLOR_ICON_DEFAULT);
+        setTextViewStartIcon(tracksBtn, R.drawable.ic_player_tracks, topIconDp, COLOR_ICON_DEFAULT);
+
+        titleText.setVisibility(isAudioMode ? View.GONE : View.VISIBLE);
+        topAudioChipsSlot.setVisibility(isAudioMode ? View.VISIBLE : View.GONE);
+        topVideoActionsRow.setVisibility(isAudioMode ? View.GONE : View.VISIBLE);
+        targetRow.resetStyleCache();
+    }
+
+    private void updateSquareButtonSize(ImageButton btn, int sizePx) {
+        if (btn == null) return;
+        ViewGroup.LayoutParams lp = btn.getLayoutParams();
+        if (lp != null && (lp.width != sizePx || lp.height != sizePx)) {
+            lp.width = sizePx;
+            lp.height = sizePx;
+            btn.setLayoutParams(lp);
+        }
     }
 
     private void buildBottomChromeBar() {
@@ -1149,9 +1225,13 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
         );
         ctrlContainerLp.topMargin = dp(10);
 
-        bottomPrimaryRow = new LinearLayout(this);
-        bottomPrimaryRow.setOrientation(LinearLayout.HORIZONTAL);
-        bottomPrimaryRow.setGravity(Gravity.CENTER);
+        bottomPrimaryRow = new DistributedChipRow(this, false);
+        bottomPrimaryRow.configure(
+            dp(46),
+            12.0f, dp(14), dp(6), dp(12),
+            11.5f, dp(10), dp(5), dp(12),
+            10.5f, dp(6), dp(4), dp(8)
+        );
 
         TextView lockBtn = makeIconChipButton(R.drawable.ic_player_lock, "잠금", false);
         lockBtn.setOnClickListener(v -> {
@@ -1162,32 +1242,36 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
             setControlsVisible(false);
             revealUnlockPillTemporarily();
         });
-        addChipWithGap(bottomPrimaryRow, lockBtn);
+        bottomPrimaryRow.addView(lockBtn);
 
         subToggleChip = makeIconChipButton(R.drawable.ic_player_subtitles, "한글자막 OFF", false);
         subToggleChip.setOnClickListener(v -> toggleKoreanSubtitles());
-        addChipWithGap(bottomPrimaryRow, subToggleChip);
+        bottomPrimaryRow.addView(subToggleChip);
 
         speedChip = makeIconChipButton(R.drawable.ic_player_speed, "1.0x", false);
         speedChip.setOnClickListener(v -> cyclePlaybackSpeed());
-        addChipWithGap(bottomPrimaryRow, speedChip);
+        bottomPrimaryRow.addView(speedChip);
 
         bottomControlsContainer.addView(bottomPrimaryRow, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         ));
 
-        bottomVideoRow = new LinearLayout(this);
-        bottomVideoRow.setOrientation(LinearLayout.HORIZONTAL);
-        bottomVideoRow.setGravity(Gravity.CENTER);
+        bottomVideoRow = new DistributedChipRow(this, false);
+        bottomVideoRow.configure(
+            dp(46),
+            12.0f, dp(14), dp(6), dp(12),
+            11.5f, dp(10), dp(5), dp(12),
+            10.5f, dp(6), dp(4), dp(8)
+        );
 
         aspectChip = makeIconChipButton(R.drawable.ic_player_aspect, SCALE_LABELS[0], false);
         aspectChip.setOnClickListener(v -> cycleAspectRatioMode());
-        addChipWithGap(bottomVideoRow, aspectChip);
+        bottomVideoRow.addView(aspectChip);
 
         rotateChip = makeIconChipButton(R.drawable.ic_player_rotate, "자동회전", false);
         rotateChip.setOnClickListener(v -> cycleOrientationMode());
-        addChipWithGap(bottomVideoRow, rotateChip);
+        bottomVideoRow.addView(rotateChip);
 
         LinearLayout.LayoutParams videoRowLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1211,37 +1295,39 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
             aspectChip.setVisibility(View.GONE);
             rotateChip.setVisibility(View.GONE);
             bottomVideoRow.setVisibility(View.GONE);
+            bottomPrimaryRow.resetStyleCache();
             return;
         }
         aspectChip.setVisibility(View.VISIBLE);
         rotateChip.setVisibility(View.VISIBLE);
 
         boolean isLandscape = getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
-        LinearLayout targetRow = isLandscape ? bottomPrimaryRow : bottomVideoRow;
-        if (aspectChip.getParent() != targetRow) {
-            reparentChip(aspectChip, targetRow);
-        }
-        if (rotateChip.getParent() != targetRow) {
-            reparentChip(rotateChip, targetRow);
-        }
-        bottomVideoRow.setVisibility(isLandscape ? View.GONE : View.VISIBLE);
+        boolean singleRowVideo = isLandscape && getScreenWidthDp() >= 540;
+        DistributedChipRow targetRow = singleRowVideo ? bottomPrimaryRow : bottomVideoRow;
+        reparentChipToRow(aspectChip, targetRow);
+        reparentChipToRow(rotateChip, targetRow);
+        bottomVideoRow.setVisibility(singleRowVideo ? View.GONE : View.VISIBLE);
+        bottomPrimaryRow.resetStyleCache();
+        bottomVideoRow.resetStyleCache();
     }
 
-    private void reparentChip(View chip, LinearLayout targetRow) {
+    private void reparentChipToRow(View chip, DistributedChipRow targetRow) {
+        if (chip == null || targetRow == null) return;
+        if (chip.getParent() == targetRow) return;
         if (chip.getParent() instanceof ViewGroup) {
             ((ViewGroup) chip.getParent()).removeView(chip);
         }
-        addChipWithGap(targetRow, chip);
+        targetRow.addView(chip);
     }
 
     private ImageButton makeBarIconButton(int iconRes, String contentDesc) {
         ImageButton btn = new ImageButton(this);
         btn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
         btn.setContentDescription(contentDesc);
-        btn.setMinimumWidth(dp(48));
-        btn.setMinimumHeight(dp(48));
-        btn.setPadding(dp(12), dp(12), dp(12), dp(12));
-        setSizedImageButtonVector(btn, iconRes, 22, COLOR_ICON_DEFAULT);
+        btn.setMinimumWidth(dp(40));
+        btn.setMinimumHeight(dp(40));
+        btn.setPadding(dp(10), dp(10), dp(10), dp(10));
+        setSizedImageButtonVector(btn, iconRes, 20, COLOR_ICON_DEFAULT);
         btn.setBackground(makeRoundedBg(Color.parseColor("#991E293B"), dp(999), Color.parseColor("#33FFFFFF"), dp(1)));
         applyBorderlessRippleForeground(btn);
         return btn;
@@ -1294,13 +1380,14 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setSingleLine(true);
+        tv.setMaxLines(1);
         tv.setEllipsize(TextUtils.TruncateAt.END);
         tv.setGravity(Gravity.CENTER_VERTICAL | Gravity.CENTER_HORIZONTAL);
         tv.setCompoundDrawablePadding(dp(6));
         setTextViewStartIcon(tv, iconRes, 16, accent ? COLOR_ICON_ACTIVE_BLUE : COLOR_ICON_DEFAULT);
-        tv.setMinWidth(dp(48));
-        tv.setMinHeight(dp(48));
-        tv.setPadding(dp(11), dp(8), dp(11), dp(8));
+        tv.setMinWidth(dp(40));
+        tv.setMinHeight(dp(40));
+        tv.setPadding(dp(11), dp(6), dp(11), dp(6));
         tv.setBackground(makeRoundedBg(
             accent ? Color.parseColor("#E60284C7") : Color.parseColor("#B31E293B"),
             dp(999),
@@ -1349,15 +1436,251 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
         return tv;
     }
 
-    private static void addChipWithGap(LinearLayout parent, View child) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        if (parent.getChildCount() > 0) {
-            lp.setMarginStart((int) (parent.getResources().getDisplayMetrics().density * 8f));
+    /**
+     * Horizontal chip row that evenly distributes children across its full measured width.
+     * Supports edge-flush spacing (outerSpacers=false) and balanced inner spacing between side
+     * icon buttons (outerSpacers=true), with 3-tier adaptive padding/text sizing so narrow portrait
+     * screens never overlap or clip trailing controls.
+     */
+    private static final class DistributedChipRow extends ViewGroup {
+        private final boolean outerSpacers;
+        private int chipHeightPx;
+        private float normalTextSp;
+        private int normalPadHPx;
+        private int normalDrawablePadPx;
+        private int normalMinGapPx;
+        private float compactTextSp;
+        private int compactPadHPx;
+        private int compactDrawablePadPx;
+        private int compactMinGapPx;
+        private float tightTextSp;
+        private int tightPadHPx;
+        private int tightDrawablePadPx;
+        private int tightMinGapPx;
+
+        private final TextPaint measurePaint = new TextPaint();
+        private final List<View> visibleChildren = new ArrayList<>(6);
+        private int appliedTier = -1;
+
+        DistributedChipRow(Context context, boolean outerSpacers) {
+            super(context);
+            this.outerSpacers = outerSpacers;
         }
-        parent.addView(child, lp);
+
+        void configure(
+            int chipHeightPx,
+            float normalTextSp, int normalPadHPx, int normalDrawablePadPx, int normalMinGapPx,
+            float compactTextSp, int compactPadHPx, int compactDrawablePadPx, int compactMinGapPx,
+            float tightTextSp, int tightPadHPx, int tightDrawablePadPx, int tightMinGapPx
+        ) {
+            this.chipHeightPx = chipHeightPx;
+            this.normalTextSp = normalTextSp;
+            this.normalPadHPx = normalPadHPx;
+            this.normalDrawablePadPx = normalDrawablePadPx;
+            this.normalMinGapPx = normalMinGapPx;
+            this.compactTextSp = compactTextSp;
+            this.compactPadHPx = compactPadHPx;
+            this.compactDrawablePadPx = compactDrawablePadPx;
+            this.compactMinGapPx = compactMinGapPx;
+            this.tightTextSp = tightTextSp;
+            this.tightPadHPx = tightPadHPx;
+            this.tightDrawablePadPx = tightDrawablePadPx;
+            this.tightMinGapPx = tightMinGapPx;
+            this.appliedTier = -1;
+            requestLayout();
+        }
+
+        void resetStyleCache() {
+            this.appliedTier = -1;
+            requestLayout();
+        }
+
+        private int estimateNaturalWidth(View child, float textSp, int padHPx, int drawablePadPx) {
+            if (child instanceof TextView) {
+                TextView tv = (TextView) child;
+                measurePaint.set(tv.getPaint());
+                measurePaint.setTextSize(TypedValue.applyDimension(
+                    TypedValue.COMPLEX_UNIT_SP,
+                    textSp,
+                    getResources().getDisplayMetrics()
+                ));
+                CharSequence text = tv.getText();
+                int textW = text != null ? (int) Math.ceil(measurePaint.measureText(text, 0, text.length())) : 0;
+                Drawable[] drawables = tv.getCompoundDrawablesRelative();
+                int iconW = 0;
+                if (drawables[0] != null) iconW += drawables[0].getBounds().width() + drawablePadPx;
+                if (drawables[2] != null) iconW += drawables[2].getBounds().width() + drawablePadPx;
+                return Math.max(chipHeightPx, textW + iconW + padHPx * 2 + 2);
+            }
+            return chipHeightPx;
+        }
+
+        private void applyTierToChildren(int tier, float textSp, int padHPx, int drawablePadPx) {
+            float targetTextPx = TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_SP,
+                textSp,
+                getResources().getDisplayMetrics()
+            );
+            for (int i = 0; i < visibleChildren.size(); i++) {
+                View child = visibleChildren.get(i);
+                if (child instanceof TextView) {
+                    TextView tv = (TextView) child;
+                    if (Math.abs(tv.getTextSize() - targetTextPx) > 0.5f) {
+                        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, textSp);
+                    }
+                    if (tv.getPaddingLeft() != padHPx || tv.getPaddingRight() != padHPx || tv.getPaddingTop() != 0 || tv.getPaddingBottom() != 0) {
+                        tv.setPadding(padHPx, 0, padHPx, 0);
+                    }
+                    if (tv.getCompoundDrawablePadding() != drawablePadPx) {
+                        tv.setCompoundDrawablePadding(drawablePadPx);
+                    }
+                    if (tv.getMinHeight() != chipHeightPx) {
+                        tv.setMinHeight(chipHeightPx);
+                        tv.setMinimumHeight(chipHeightPx);
+                    }
+                }
+            }
+            appliedTier = tier;
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            visibleChildren.clear();
+            int totalChildCount = getChildCount();
+            for (int i = 0; i < totalChildCount; i++) {
+                View child = getChildAt(i);
+                if (child.getVisibility() != GONE) {
+                    visibleChildren.add(child);
+                }
+            }
+
+            int widthSize = MeasureSpec.getSize(widthMeasureSpec);
+            if (visibleChildren.isEmpty()) {
+                setMeasuredDimension(widthSize, 0);
+                return;
+            }
+
+            int availW = Math.max(0, widthSize - getPaddingLeft() - getPaddingRight());
+            int count = visibleChildren.size();
+            int gapSlots = outerSpacers ? (count + 1) : Math.max(0, count - 1);
+
+            int sumNormal = 0;
+            for (int i = 0; i < count; i++) {
+                sumNormal += estimateNaturalWidth(visibleChildren.get(i), normalTextSp, normalPadHPx, normalDrawablePadPx);
+            }
+
+            int tier;
+            float textSp;
+            int padHPx;
+            int drawablePadPx;
+            int minGapPx;
+            if (availW <= 0 || sumNormal + gapSlots * normalMinGapPx <= availW) {
+                tier = 0;
+                textSp = normalTextSp;
+                padHPx = normalPadHPx;
+                drawablePadPx = normalDrawablePadPx;
+                minGapPx = normalMinGapPx;
+            } else {
+                int sumCompact = 0;
+                for (int i = 0; i < count; i++) {
+                    sumCompact += estimateNaturalWidth(visibleChildren.get(i), compactTextSp, compactPadHPx, compactDrawablePadPx);
+                }
+                if (sumCompact + gapSlots * compactMinGapPx <= availW) {
+                    tier = 1;
+                    textSp = compactTextSp;
+                    padHPx = compactPadHPx;
+                    drawablePadPx = compactDrawablePadPx;
+                    minGapPx = compactMinGapPx;
+                } else {
+                    tier = 2;
+                    textSp = tightTextSp;
+                    padHPx = tightPadHPx;
+                    drawablePadPx = tightDrawablePadPx;
+                    minGapPx = tightMinGapPx;
+                }
+            }
+
+            applyTierToChildren(tier, textSp, padHPx, drawablePadPx);
+
+            int heightSpec = MeasureSpec.makeMeasureSpec(chipHeightPx, MeasureSpec.EXACTLY);
+            int widthAtMostSpec = availW > 0
+                ? MeasureSpec.makeMeasureSpec(availW, MeasureSpec.AT_MOST)
+                : MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED);
+            int totalMeasuredW = 0;
+            for (int i = 0; i < count; i++) {
+                View child = visibleChildren.get(i);
+                child.measure(widthAtMostSpec, heightSpec);
+                totalMeasuredW += child.getMeasuredWidth();
+            }
+
+            int maxAllowedW = availW - gapSlots * minGapPx;
+            if (availW > 0 && totalMeasuredW > maxAllowedW && totalMeasuredW > 0) {
+                int budgetW = Math.max(count, maxAllowedW);
+                float scale = (float) budgetW / (float) totalMeasuredW;
+                int remainingBudget = budgetW;
+                for (int i = 0; i < count; i++) {
+                    View child = visibleChildren.get(i);
+                    int targetW = (i == count - 1)
+                        ? Math.max(1, remainingBudget)
+                        : Math.max(1, Math.round(child.getMeasuredWidth() * scale));
+                    remainingBudget -= targetW;
+                    child.measure(MeasureSpec.makeMeasureSpec(targetW, MeasureSpec.EXACTLY), heightSpec);
+                }
+            }
+
+            setMeasuredDimension(widthSize, chipHeightPx + getPaddingTop() + getPaddingBottom());
+        }
+
+        @Override
+        protected void onLayout(boolean changed, int l, int t, int r, int b) {
+            visibleChildren.clear();
+            int totalChildCount = getChildCount();
+            for (int i = 0; i < totalChildCount; i++) {
+                View child = getChildAt(i);
+                if (child.getVisibility() != GONE) {
+                    visibleChildren.add(child);
+                }
+            }
+            int count = visibleChildren.size();
+            if (count == 0) return;
+
+            int padL = getPaddingLeft();
+            int padT = getPaddingTop();
+            int availW = Math.max(0, (r - l) - padL - getPaddingRight());
+            int totalW = 0;
+            for (int i = 0; i < count; i++) {
+                totalW += visibleChildren.get(i).getMeasuredWidth();
+            }
+
+            if (count == 1) {
+                View c = visibleChildren.get(0);
+                int cx = padL + Math.max(0, (availW - c.getMeasuredWidth()) / 2);
+                c.layout(cx, padT, cx + c.getMeasuredWidth(), padT + c.getMeasuredHeight());
+                return;
+            }
+
+            if (outerSpacers) {
+                float gap = Math.max(0f, (availW - totalW) / (float) (count + 1));
+                float curX = padL + gap;
+                for (int i = 0; i < count; i++) {
+                    View c = visibleChildren.get(i);
+                    int cx = Math.round(curX);
+                    int cw = c.getMeasuredWidth();
+                    c.layout(cx, padT, cx + cw, padT + c.getMeasuredHeight());
+                    curX += cw + gap;
+                }
+            } else {
+                float gap = Math.max(0f, (availW - totalW) / (float) (count - 1));
+                float curX = padL;
+                for (int i = 0; i < count; i++) {
+                    View c = visibleChildren.get(i);
+                    int cw = c.getMeasuredWidth();
+                    int cx = (i == count - 1) ? (padL + availW - cw) : Math.round(curX);
+                    c.layout(cx, padT, cx + cw, padT + c.getMeasuredHeight());
+                    curX += cw + gap;
+                }
+            }
+        }
     }
 
     private static GradientDrawable makeRoundedBg(int fillColor, int radiusPx, int strokeColor, int strokePx) {
@@ -1859,7 +2182,7 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
 
         boolean bgOn = KoraMediaPlaybackService.isBackgroundPlayEnabled();
         bgToggleChip.setText(bgOn ? "백그라운드 ON" : "백그라운드");
-        setTextViewStartIcon(bgToggleChip, R.drawable.ic_player_headphones, 16, bgOn ? COLOR_ICON_ACTIVE_GREEN : COLOR_ICON_DEFAULT);
+        setTextViewStartIcon(bgToggleChip, R.drawable.ic_player_headphones, isAudioMode ? 14 : 15, bgOn ? COLOR_ICON_ACTIVE_GREEN : COLOR_ICON_DEFAULT);
         bgToggleChip.setBackground(makeRoundedBg(
             bgOn ? Color.parseColor("#D9059669") : Color.parseColor("#991E293B"),
             dp(999),
@@ -1925,6 +2248,7 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
         super.onConfigurationChanged(newConfig);
         applyImmersiveFullscreen();
         applySafeChromeInsets();
+        syncTopChromeLayout();
         syncBottomControlsLayout();
         if (rootContainer != null) {
             ViewCompat.requestApplyInsets(rootContainer);
@@ -1997,6 +2321,8 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
                 centerPlayOverlay.setVisibility(showCenter ? View.VISIBLE : View.GONE);
             }
         }
+        applySafeChromeInsets();
+        syncTopChromeLayout();
         syncBottomControlsLayout();
         syncPlayPauseButton();
     }
@@ -2127,6 +2453,11 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
             return String.format(Locale.US, "%02d:%02d:%02d", hr, min, sec);
         }
         return String.format(Locale.US, "%02d:%02d", min, sec);
+    }
+
+    private int getScreenWidthDp() {
+        float density = Math.max(1f, getResources().getDisplayMetrics().density);
+        return Math.round(getResources().getDisplayMetrics().widthPixels / density);
     }
 
     private int dp(int value) {
