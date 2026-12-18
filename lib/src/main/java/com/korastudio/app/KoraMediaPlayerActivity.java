@@ -33,6 +33,8 @@ import android.widget.TextView;
 import android.widget.Toast;
 import androidx.activity.OnBackPressedCallback;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
@@ -119,10 +121,14 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
     private TextView audioStageSubtitle;
 
     private TextView koSubtitleView;
+    private LinearLayout topBadgesCol;
     private TextView subtitleStatusBadge;
     private TextView speedHoldBadge;
 
     // Center & Side Gesture HUDs
+    private LinearLayout centerPlayOverlay;
+    private TextView centerPrevBtn;
+    private TextView centerNextBtn;
     private LinearLayout centerHudCard;
     private TextView centerHudTitle;
     private TextView centerHudValue;
@@ -166,7 +172,13 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
     private float dragStartBrightness = 0.5f;
     private float dragStartVolumeFraction = 0.5f;
     private int touchSlopPx = 24;
-    private int edgeGuardPx = 32;
+    private int topEdgeGuardPx = 36;
+    private int bottomEdgeGuardPx = 44;
+    private int sideEdgeGuardPx = 24;
+    private int safeInsetLeft = 0;
+    private int safeInsetTop = 0;
+    private int safeInsetRight = 0;
+    private int safeInsetBottom = 0;
 
     // Cumulative double-tap state
     private int cumulativeLeftTapSec = 0;
@@ -185,6 +197,9 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
 
     private final Runnable hideCenterHudRunnable = () -> {
         if (centerHudCard != null) centerHudCard.setVisibility(View.GONE);
+        if (centerPlayOverlay != null && controlsVisible && !touchLocked) {
+            centerPlayOverlay.setVisibility(View.VISIBLE);
+        }
     };
 
     private final Runnable hideLeftRippleRunnable = () -> {
@@ -223,15 +238,25 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
 
         try {
             WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                getWindow().getAttributes().layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                getWindow().getAttributes().layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            }
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             initialWindowBrightness = getWindow().getAttributes().screenBrightness;
             audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
 
             touchSlopPx = ViewConfiguration.get(this).getScaledTouchSlop();
-            edgeGuardPx = dp(20);
+            topEdgeGuardPx = dp(36);
+            bottomEdgeGuardPx = dp(44);
+            sideEdgeGuardPx = dp(24);
 
             loadUserMediaSettings();
             buildPlayerUi();
+            setupWindowInsetsHandling();
             setupGestureDetectors();
             applyImmersiveFullscreen();
 
@@ -631,7 +656,7 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
         rootContainer.addView(koSubtitleView, subLp);
 
         // 5. Top Floating Badges (2.0x Long-Press Speed & Subtitle Pipeline Status)
-        LinearLayout topBadgesCol = new LinearLayout(this);
+        topBadgesCol = new LinearLayout(this);
         topBadgesCol.setOrientation(LinearLayout.VERTICAL);
         topBadgesCol.setGravity(Gravity.CENTER_HORIZONTAL);
 
@@ -684,7 +709,9 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
         rightLp.rightMargin = dp(42);
         rootContainer.addView(rightRippleBadge, rightLp);
 
-        // 7. Center Gesture HUD (Seek Target `04:12 (+00:15)` / Brightness / Volume / Zoom)
+        // 7. Center Play/Pause Overlay & Center Gesture HUD
+        buildCenterPlayOverlay();
+
         centerHudCard = new LinearLayout(this);
         centerHudCard.setOrientation(LinearLayout.VERTICAL);
         centerHudCard.setGravity(Gravity.CENTER);
@@ -724,7 +751,7 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
 
         // 10. Touch Lock Floating Unlock Button
         lockUnlockFloatingBtn = makeChipButton("🔒 터치 잠금 해제", true);
-        lockUnlockFloatingBtn.setPadding(dp(18), dp(10), dp(18), dp(10));
+        lockUnlockFloatingBtn.setPadding(dp(18), dp(12), dp(18), dp(12));
         lockUnlockFloatingBtn.setVisibility(View.GONE);
         lockUnlockFloatingBtn.setOnClickListener(v -> {
             touchLocked = false;
@@ -737,20 +764,141 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
             ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.CENTER_VERTICAL | Gravity.START
         );
-        unlockLp.leftMargin = dp(20);
+        unlockLp.leftMargin = dp(24);
         rootContainer.addView(lockUnlockFloatingBtn, unlockLp);
 
         setContentView(rootContainer);
+    }
+
+    private void setupWindowInsetsHandling() {
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer, (view, windowInsets) -> {
+            Insets visibleInsets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars()
+                    | WindowInsetsCompat.Type.displayCutout()
+                    | WindowInsetsCompat.Type.systemGestures()
+            );
+            Insets persistentInsets = windowInsets.getInsetsIgnoringVisibility(
+                WindowInsetsCompat.Type.systemBars()
+                    | WindowInsetsCompat.Type.displayCutout()
+            );
+            safeInsetLeft = Math.max(visibleInsets.left, persistentInsets.left);
+            safeInsetTop = Math.max(visibleInsets.top, persistentInsets.top);
+            safeInsetRight = Math.max(visibleInsets.right, persistentInsets.right);
+            safeInsetBottom = Math.max(visibleInsets.bottom, persistentInsets.bottom);
+            applySafeChromeInsets();
+            return windowInsets;
+        });
+        applySafeChromeInsets();
+        ViewCompat.requestApplyInsets(rootContainer);
+    }
+
+    private void applySafeChromeInsets() {
+        boolean isPortrait = getResources().getConfiguration().orientation == Configuration.ORIENTATION_PORTRAIT;
+        int topPad = Math.max(safeInsetTop, dp(isPortrait ? 32 : 12)) + dp(isPortrait ? 20 : 10);
+        int bottomPad = Math.max(safeInsetBottom, dp(isPortrait ? 40 : 14)) + dp(isPortrait ? 24 : 12);
+        int leftPad = Math.max(safeInsetLeft, dp(isPortrait ? 16 : 20)) + dp(8);
+        int rightPad = Math.max(safeInsetRight, dp(isPortrait ? 16 : 20)) + dp(8);
+
+        topEdgeGuardPx = topPad + dp(8);
+        bottomEdgeGuardPx = bottomPad + dp(12);
+        sideEdgeGuardPx = Math.max(dp(24), Math.max(safeInsetLeft, safeInsetRight) + dp(8));
+
+        if (topChromeBar != null) {
+            topChromeBar.setPadding(leftPad, topPad, rightPad, dp(14));
+        }
+        if (bottomChromeBar != null) {
+            bottomChromeBar.setPadding(leftPad, dp(14), rightPad, bottomPad);
+        }
+        if (topBadgesCol != null && topBadgesCol.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) topBadgesCol.getLayoutParams();
+            lp.topMargin = topPad + dp(56);
+            topBadgesCol.setLayoutParams(lp);
+        }
+        if (koSubtitleView != null && koSubtitleView.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) koSubtitleView.getLayoutParams();
+            lp.setMargins(leftPad + dp(12), 0, rightPad + dp(12), dp(subtitleBottomMarginDp) + bottomPad + dp(40));
+            koSubtitleView.setLayoutParams(lp);
+        }
+        if (lockUnlockFloatingBtn != null && lockUnlockFloatingBtn.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) lockUnlockFloatingBtn.getLayoutParams();
+            lp.leftMargin = leftPad + dp(4);
+            lockUnlockFloatingBtn.setLayoutParams(lp);
+        }
+    }
+
+    private void buildCenterPlayOverlay() {
+        centerPlayOverlay = new LinearLayout(this);
+        centerPlayOverlay.setOrientation(LinearLayout.HORIZONTAL);
+        centerPlayOverlay.setGravity(Gravity.CENTER);
+
+        centerPrevBtn = new TextView(this);
+        centerPrevBtn.setText("⏮");
+        centerPrevBtn.setContentDescription("이전 트랙");
+        centerPrevBtn.setTextColor(Color.WHITE);
+        centerPrevBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        centerPrevBtn.setGravity(Gravity.CENTER);
+        centerPrevBtn.setMinWidth(dp(54));
+        centerPrevBtn.setMinHeight(dp(54));
+        centerPrevBtn.setBackground(makeRoundedBg(Color.parseColor("#A60F172A"), dp(999), Color.parseColor("#4DFFFFFF"), dp(1)));
+        centerPrevBtn.setVisibility(View.GONE);
+        centerPrevBtn.setOnClickListener(v -> {
+            KoraMediaPlaybackService.playPreviousOrRewind(this);
+            scheduleAutoHideControls();
+        });
+        LinearLayout.LayoutParams prevLp = new LinearLayout.LayoutParams(dp(54), dp(54));
+        prevLp.rightMargin = dp(24);
+        centerPlayOverlay.addView(centerPrevBtn, prevLp);
+
+        playPauseBtn = new TextView(this);
+        playPauseBtn.setText("⏸");
+        playPauseBtn.setContentDescription("재생 또는 일시정지");
+        playPauseBtn.setTextColor(Color.WHITE);
+        playPauseBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+        playPauseBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        playPauseBtn.setGravity(Gravity.CENTER);
+        playPauseBtn.setMinWidth(dp(72));
+        playPauseBtn.setMinHeight(dp(72));
+        playPauseBtn.setBackground(makeRoundedBg(Color.parseColor("#CC0F172A"), dp(999), Color.parseColor("#66FFFFFF"), dp(2)));
+        playPauseBtn.setOnClickListener(v -> {
+            KoraMediaPlaybackService.togglePlayPause();
+            syncPlayPauseButton();
+            scheduleAutoHideControls();
+        });
+        centerPlayOverlay.addView(playPauseBtn, new LinearLayout.LayoutParams(dp(72), dp(72)));
+
+        centerNextBtn = new TextView(this);
+        centerNextBtn.setText("⏭");
+        centerNextBtn.setContentDescription("다음 트랙");
+        centerNextBtn.setTextColor(Color.WHITE);
+        centerNextBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        centerNextBtn.setGravity(Gravity.CENTER);
+        centerNextBtn.setMinWidth(dp(54));
+        centerNextBtn.setMinHeight(dp(54));
+        centerNextBtn.setBackground(makeRoundedBg(Color.parseColor("#A60F172A"), dp(999), Color.parseColor("#4DFFFFFF"), dp(1)));
+        centerNextBtn.setVisibility(View.GONE);
+        centerNextBtn.setOnClickListener(v -> {
+            KoraMediaPlaybackService.playNext(this);
+            scheduleAutoHideControls();
+        });
+        LinearLayout.LayoutParams nextLp = new LinearLayout.LayoutParams(dp(54), dp(54));
+        nextLp.leftMargin = dp(24);
+        centerPlayOverlay.addView(centerNextBtn, nextLp);
+
+        rootContainer.addView(centerPlayOverlay, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER
+        ));
     }
 
     private void buildTopChromeBar() {
         topChromeBar = new LinearLayout(this);
         topChromeBar.setOrientation(LinearLayout.HORIZONTAL);
         topChromeBar.setGravity(Gravity.CENTER_VERTICAL);
-        topChromeBar.setPadding(dp(14), dp(14), dp(14), dp(12));
+        topChromeBar.setPadding(dp(20), dp(24), dp(20), dp(14));
         topChromeBar.setBackground(new GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
-            new int[] { Color.parseColor("#D807090E"), Color.TRANSPARENT }
+            new int[] { Color.parseColor("#E007090E"), Color.TRANSPARENT }
         ));
 
         TextView backBtn = makeChipButton("← 닫기", false);
@@ -777,23 +925,15 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
         trackCountBadge.setOnClickListener(v -> showQueuePickerDialog());
         addChipWithGap(actionsRow, trackCountBadge);
 
-        rotateChip = makeChipButton("🔄 자동회전", false);
-        rotateChip.setOnClickListener(v -> cycleOrientationMode());
-        addChipWithGap(actionsRow, rotateChip);
-
-        subToggleChip = makeChipButton("한글자막 OFF", false);
-        subToggleChip.setOnClickListener(v -> toggleKoreanSubtitles());
-        addChipWithGap(actionsRow, subToggleChip);
-
         bgToggleChip = makeChipButton("🎧 백그라운드", false);
         bgToggleChip.setOnClickListener(v -> toggleBackgroundPlay());
         addChipWithGap(actionsRow, bgToggleChip);
 
-        TextView tracksBtn = makeChipButton("음성/자막 트랙", false);
+        TextView tracksBtn = makeChipButton("트랙", false);
         tracksBtn.setOnClickListener(v -> showAudioSpuTrackDialog());
         addChipWithGap(actionsRow, tracksBtn);
 
-        TextView extPlayerBtn = makeChipButton("외부 플레이어", false);
+        TextView extPlayerBtn = makeChipButton("외부 재생", false);
         extPlayerBtn.setOnClickListener(v -> openCurrentInExternalPlayer());
         addChipWithGap(actionsRow, extPlayerBtn);
 
@@ -813,10 +953,10 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
     private void buildBottomChromeBar() {
         bottomChromeBar = new LinearLayout(this);
         bottomChromeBar.setOrientation(LinearLayout.VERTICAL);
-        bottomChromeBar.setPadding(dp(16), dp(14), dp(16), dp(16));
+        bottomChromeBar.setPadding(dp(20), dp(14), dp(20), dp(36));
         bottomChromeBar.setBackground(new GradientDrawable(
             GradientDrawable.Orientation.BOTTOM_TOP,
-            new int[] { Color.parseColor("#E007090E"), Color.TRANSPARENT }
+            new int[] { Color.parseColor("#E607090E"), Color.TRANSPARENT }
         ));
 
         // Row 1: Timeline SeekBar
@@ -827,12 +967,14 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
         elapsedTimeText = new TextView(this);
         elapsedTimeText.setText("00:00");
         elapsedTimeText.setTextColor(Color.WHITE);
-        elapsedTimeText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        elapsedTimeText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         elapsedTimeText.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         seekRow.addView(elapsedTimeText);
 
         timelineSeekBar = new SeekBar(this);
         timelineSeekBar.setMax(1000);
+        timelineSeekBar.setMinimumHeight(dp(48));
+        timelineSeekBar.setPadding(dp(12), dp(12), dp(12), dp(12));
         timelineSeekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
@@ -870,20 +1012,20 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
         totalTimeText = new TextView(this);
         totalTimeText.setText("00:00");
         totalTimeText.setTextColor(Color.parseColor("#CBD5E1"));
-        totalTimeText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        totalTimeText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         totalTimeText.setTypeface(Typeface.MONOSPACE);
         seekRow.addView(totalTimeText);
 
         bottomChromeBar.addView(seekRow);
 
-        // Row 2: Transport & Aspect / Speed / Lock controls (scrollable on narrow portrait widths)
+        // Row 2: Streamlined Core Auxiliary Controls (Lock / Subtitle / Speed / Aspect / Rotate)
         HorizontalScrollView controlsScroll = new HorizontalScrollView(this);
         controlsScroll.setHorizontalScrollBarEnabled(false);
         controlsScroll.setFillViewport(true);
         LinearLayout controlsRow = new LinearLayout(this);
         controlsRow.setOrientation(LinearLayout.HORIZONTAL);
-        controlsRow.setGravity(Gravity.CENTER_VERTICAL);
-        controlsRow.setPadding(0, dp(6), 0, 0);
+        controlsRow.setGravity(Gravity.CENTER);
+        controlsRow.setPadding(0, dp(8), 0, 0);
 
         TextView lockBtn = makeChipButton("🔒 잠금", false);
         lockBtn.setOnClickListener(v -> {
@@ -891,50 +1033,11 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
             setControlsVisible(false);
             revealUnlockPillTemporarily();
         });
-        controlsRow.addView(lockBtn);
+        addChipWithGap(controlsRow, lockBtn);
 
-        LinearLayout transportCenter = new LinearLayout(this);
-        transportCenter.setOrientation(LinearLayout.HORIZONTAL);
-        transportCenter.setGravity(Gravity.CENTER);
-
-        TextView prevBtn = makeChipButton("⏮", false);
-        prevBtn.setOnClickListener(v -> {
-            KoraMediaPlaybackService.playPreviousOrRewind(this);
-            scheduleAutoHideControls();
-        });
-        addChipWithGap(transportCenter, prevBtn);
-
-        TextView rewBtn = makeChipButton("-" + doubleTapSeekSec + "초", false);
-        rewBtn.setOnClickListener(v -> {
-            KoraMediaPlaybackService.seekDelta(-doubleTapSeekSec * 1000L);
-            scheduleAutoHideControls();
-        });
-        addChipWithGap(transportCenter, rewBtn);
-
-        playPauseBtn = makeChipButton("⏸ 일시정지", true);
-        playPauseBtn.setPadding(dp(18), dp(8), dp(18), dp(8));
-        playPauseBtn.setOnClickListener(v -> {
-            KoraMediaPlaybackService.togglePlayPause();
-            syncPlayPauseButton();
-            scheduleAutoHideControls();
-        });
-        addChipWithGap(transportCenter, playPauseBtn);
-
-        TextView fwdBtn = makeChipButton("+" + doubleTapSeekSec + "초", false);
-        fwdBtn.setOnClickListener(v -> {
-            KoraMediaPlaybackService.seekDelta(doubleTapSeekSec * 1000L);
-            scheduleAutoHideControls();
-        });
-        addChipWithGap(transportCenter, fwdBtn);
-
-        TextView nextBtn = makeChipButton("⏭", false);
-        nextBtn.setOnClickListener(v -> {
-            KoraMediaPlaybackService.playNext(this);
-            scheduleAutoHideControls();
-        });
-        addChipWithGap(transportCenter, nextBtn);
-
-        controlsRow.addView(transportCenter, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        subToggleChip = makeChipButton("한글자막 OFF", false);
+        subToggleChip.setOnClickListener(v -> toggleKoreanSubtitles());
+        addChipWithGap(controlsRow, subToggleChip);
 
         speedChip = makeChipButton("1.0x", false);
         speedChip.setOnClickListener(v -> cyclePlaybackSpeed());
@@ -943,6 +1046,10 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
         aspectChip = makeChipButton(SCALE_LABELS[0], false);
         aspectChip.setOnClickListener(v -> cycleAspectRatioMode());
         addChipWithGap(controlsRow, aspectChip);
+
+        rotateChip = makeChipButton("🔄 자동회전", false);
+        rotateChip.setOnClickListener(v -> cycleOrientationMode());
+        addChipWithGap(controlsRow, rotateChip);
 
         controlsScroll.addView(controlsRow, new HorizontalScrollView.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -961,13 +1068,16 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
         TextView tv = new TextView(this);
         tv.setText(label);
         tv.setTextColor(Color.WHITE);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setPadding(dp(12), dp(7), dp(12), dp(7));
+        tv.setGravity(Gravity.CENTER);
+        tv.setMinWidth(dp(48));
+        tv.setMinHeight(dp(48));
+        tv.setPadding(dp(14), dp(10), dp(14), dp(10));
         tv.setBackground(makeRoundedBg(
-            accent ? Color.parseColor("#E60284C7") : Color.parseColor("#991E293B"),
+            accent ? Color.parseColor("#E60284C7") : Color.parseColor("#B31E293B"),
             dp(999),
-            accent ? Color.parseColor("#667DD3FC") : Color.parseColor("#33FFFFFF"),
+            accent ? Color.parseColor("#667DD3FC") : Color.parseColor("#3DFFFFFF"),
             dp(1)
         ));
         return tv;
@@ -991,7 +1101,7 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
             ViewGroup.LayoutParams.WRAP_CONTENT
         );
         if (parent.getChildCount() > 0) {
-            lp.leftMargin = (int) (parent.getResources().getDisplayMetrics().density * 6f);
+            lp.leftMargin = (int) (parent.getResources().getDisplayMetrics().density * 8f);
         }
         parent.addView(child, lp);
     }
@@ -1125,8 +1235,11 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
                 }
                 int w = Math.max(1, rootContainer.getWidth());
                 int h = Math.max(1, rootContainer.getHeight());
-                // Ignore drags originating inside system bar gesture guard bands
-                if (touchDownY < edgeGuardPx || touchDownY > h - edgeGuardPx) {
+                // Ignore drags originating inside system bar / cutout / gesture handle guard bands
+                if (touchDownY < topEdgeGuardPx
+                    || touchDownY > h - bottomEdgeGuardPx
+                    || touchDownX < sideEdgeGuardPx
+                    || touchDownX > w - sideEdgeGuardPx) {
                     break;
                 }
 
@@ -1282,6 +1395,9 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
         if (showBar) {
             centerHudBar.setProgress(Math.max(0, Math.min(1000, progressPermille)));
         }
+        if (centerPlayOverlay != null) {
+            centerPlayOverlay.setVisibility(View.GONE);
+        }
         centerHudCard.setVisibility(View.VISIBLE);
     }
 
@@ -1291,6 +1407,10 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
         controlsVisible = visible;
         topChromeBar.setVisibility(visible ? View.VISIBLE : View.GONE);
         bottomChromeBar.setVisibility(visible ? View.VISIBLE : View.GONE);
+        if (centerPlayOverlay != null) {
+            boolean showCenter = visible && !touchLocked && (centerHudCard == null || centerHudCard.getVisibility() != View.VISIBLE);
+            centerPlayOverlay.setVisibility(showCenter ? View.VISIBLE : View.GONE);
+        }
         if (visible) {
             scheduleAutoHideControls();
         } else {
@@ -1522,6 +1642,10 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         applyImmersiveFullscreen();
+        applySafeChromeInsets();
+        if (rootContainer != null) {
+            ViewCompat.requestApplyInsets(rootContainer);
+        }
         if (audioStageCard != null) {
             ViewGroup.LayoutParams lp = audioStageCard.getLayoutParams();
             if (lp != null) {
@@ -1539,7 +1663,10 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
     }
 
     private void syncPlayPauseButton() {
-        playPauseBtn.setText(isCurrentlyPlaying() ? "⏸ 일시정지" : "▶ 재생");
+        if (playPauseBtn == null) return;
+        boolean playing = isCurrentlyPlaying();
+        playPauseBtn.setText(playing ? "⏸" : "▶");
+        playPauseBtn.setContentDescription(playing ? "일시정지" : "재생");
     }
 
     private boolean isCurrentlyPlaying() {
@@ -1551,6 +1678,13 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
         if (track == null) return;
         titleText.setText(track.title);
         trackCountBadge.setText("목록 " + (idx + 1) + "/" + Math.max(1, total));
+        boolean hasMultipleTracks = total > 1;
+        if (centerPrevBtn != null) {
+            centerPrevBtn.setVisibility(hasMultipleTracks ? View.VISIBLE : View.GONE);
+        }
+        if (centerNextBtn != null) {
+            centerNextBtn.setVisibility(hasMultipleTracks ? View.VISIBLE : View.GONE);
+        }
         if (track.isAudio) {
             audioStageTitle.setText(track.title);
             audioStageSubtitle.setText(track.packTitle + " · 트랙 " + (idx + 1) + " / " + Math.max(1, total));
