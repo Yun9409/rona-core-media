@@ -189,13 +189,22 @@ public final class KoraMediaVaultManager {
     }
 
     public static void ensureNoMediaRecursive(File dir) {
+        ensureNoMediaRecursiveInternal(dir, new HashSet<String>());
+    }
+
+    private static void ensureNoMediaRecursiveInternal(File dir, Set<String> visitedDirs) {
         if (dir == null || !dir.isDirectory()) return;
+        try {
+            String canon = dir.getCanonicalPath();
+            if (!visitedDirs.add(canon)) return;
+        } catch (Throwable ignored) {}
         RonaVaultContract.ensureNoMediaSilent(dir);
         File[] children = dir.listFiles();
         if (children == null) return;
         for (File child : children) {
-            if (child.isDirectory() && !child.getName().startsWith(".")) {
-                ensureNoMediaRecursive(child);
+            String name = child.getName();
+            if (child.isDirectory() && !name.startsWith(".") && !"__MACOSX".equals(name)) {
+                ensureNoMediaRecursiveInternal(child, visitedDirs);
             }
         }
     }
@@ -230,6 +239,46 @@ public final class KoraMediaVaultManager {
         if (name == null) return "";
         int dot = name.lastIndexOf('.');
         return dot > 0 ? name.substring(0, dot) : name;
+    }
+
+    private static final Set<String> SUBTITLE_LANG_SUFFIXES = new HashSet<>(Arrays.asList(
+        "ko", "kr", "kor", "korean", "ko-kr", "ko_kr",
+        "en", "eng", "english", "en-us", "en_us", "en-gb", "en_gb",
+        "ja", "jp", "jpn", "japanese", "ja-jp", "ja_jp",
+        "zh", "cn", "zho", "chs", "cht", "zh-cn", "zh-tw", "zh_cn", "zh_tw",
+        "es", "fr", "de", "ru", "pt", "vi", "th", "id",
+        "forced", "sdh", "cc", "default", "hi", "sub", "subs"
+    ));
+
+    /**
+     * Strips subtitle extension and trailing language/track tags (e.g. "ep01.ko.srt" -> "ep01")
+     * so external subtitles match their corresponding video by filename stem.
+     */
+    public static String normalizeSubtitleStem(String fileName) {
+        String stem = stripExtension(fileName).trim();
+        for (int pass = 0; pass < 2; pass++) {
+            int dot = stem.lastIndexOf('.');
+            if (dot <= 0 || dot >= stem.length() - 1) break;
+            String suffix = stem.substring(dot + 1).trim().toLowerCase(Locale.ROOT);
+            if (SUBTITLE_LANG_SUFFIXES.contains(suffix)) {
+                stem = stem.substring(0, dot).trim();
+            } else {
+                break;
+            }
+        }
+        return stem;
+    }
+
+    private static boolean isKoreanSubtitleFileName(String fileName) {
+        if (fileName == null) return false;
+        String lower = fileName.toLowerCase(Locale.ROOT);
+        return lower.endsWith(".ko.srt")
+            || lower.endsWith(".kr.srt")
+            || lower.endsWith(".kor.srt")
+            || lower.endsWith(".korean.srt")
+            || lower.endsWith(".ko.ass")
+            || lower.endsWith(".ko.vtt")
+            || lower.endsWith(".ko.smi");
     }
 
     public static File getKoSrtFileForMedia(File mediaFile) {
@@ -597,25 +646,234 @@ public final class KoraMediaVaultManager {
 
     public static List<File> collectMediaFilesSorted(File itemDir) {
         List<File> list = new ArrayList<>();
-        collectMediaFilesRecursive(itemDir, list, 0);
+        collectMediaFilesRecursive(itemDir, list, new HashSet<String>());
         Collections.sort(list, (a, b) -> a.getAbsolutePath().compareToIgnoreCase(b.getAbsolutePath()));
         return list;
     }
 
-    private static void collectMediaFilesRecursive(File dir, List<File> out, int depth) {
-        if (dir == null || !dir.isDirectory() || depth > 8) return;
+    private static void collectMediaFilesRecursive(File dir, List<File> out, Set<String> visitedDirs) {
+        if (dir == null || !dir.isDirectory()) return;
+        try {
+            String canon = dir.getCanonicalPath();
+            if (!visitedDirs.add(canon)) return;
+        } catch (Throwable ignored) {}
         File[] children = dir.listFiles();
         if (children == null) return;
         for (File c : children) {
             String name = c.getName();
-            if (name.startsWith(".")) continue;
+            if (name.startsWith(".") || "__MACOSX".equals(name)) continue;
             if (c.isDirectory()) {
                 RonaVaultContract.ensureNoMediaSilent(c);
-                collectMediaFilesRecursive(c, out, depth + 1);
+                collectMediaFilesRecursive(c, out, visitedDirs);
             } else if (c.isFile() && isMediaFile(name)) {
                 out.add(c);
             }
         }
+    }
+
+    public static List<File> collectSubtitleFilesSorted(File itemDir) {
+        List<File> list = new ArrayList<>();
+        collectSubtitleFilesRecursive(itemDir, list, new HashSet<String>());
+        Collections.sort(list, (a, b) -> a.getAbsolutePath().compareToIgnoreCase(b.getAbsolutePath()));
+        return list;
+    }
+
+    private static void collectSubtitleFilesRecursive(File dir, List<File> out, Set<String> visitedDirs) {
+        if (dir == null || !dir.isDirectory()) return;
+        try {
+            String canon = dir.getCanonicalPath();
+            if (!visitedDirs.add(canon)) return;
+        } catch (Throwable ignored) {}
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File c : children) {
+            String name = c.getName();
+            if (name.startsWith(".") || "__MACOSX".equals(name)) continue;
+            if (c.isDirectory()) {
+                collectSubtitleFilesRecursive(c, out, visitedDirs);
+            } else if (c.isFile() && isSubtitleFile(name)) {
+                out.add(c);
+            }
+        }
+    }
+
+    public static final class SubtitleMatchPlan {
+        public final Map<String, List<File>> matchedByMediaCanonicalPath;
+        public final List<File> standaloneSubtitles;
+        public final int matchedSubtitleCount;
+
+        SubtitleMatchPlan(
+            Map<String, List<File>> matchedByMediaCanonicalPath,
+            List<File> standaloneSubtitles,
+            int matchedSubtitleCount
+        ) {
+            this.matchedByMediaCanonicalPath = matchedByMediaCanonicalPath;
+            this.standaloneSubtitles = standaloneSubtitles;
+            this.matchedSubtitleCount = matchedSubtitleCount;
+        }
+    }
+
+    private static String safeCanonicalPath(File f) {
+        if (f == null) return "";
+        try {
+            return f.getCanonicalPath();
+        } catch (Throwable ignored) {
+            return f.getAbsolutePath();
+        }
+    }
+
+    private static String relativeDirSegments(File rootDir, File file) {
+        if (file == null) return "";
+        File parent = file.getParentFile();
+        if (parent == null) return "";
+        String rootCanon = safeCanonicalPath(rootDir);
+        String parentCanon = safeCanonicalPath(parent);
+        if (parentCanon.equals(rootCanon)) return "";
+        String prefix = rootCanon + File.separator;
+        if (parentCanon.startsWith(prefix)) {
+            return parentCanon.substring(prefix.length()).replace('\\', '/');
+        }
+        return "";
+    }
+
+    private static int commonDirPrefixDepth(String dirA, String dirB) {
+        if (dirA.isEmpty() || dirB.isEmpty()) return 0;
+        String[] segA = dirA.split("/");
+        String[] segB = dirB.split("/");
+        int limit = Math.min(segA.length, segB.length);
+        int common = 0;
+        for (int i = 0; i < limit; i++) {
+            if (segA[i].equalsIgnoreCase(segB[i])) {
+                common++;
+            } else {
+                break;
+            }
+        }
+        return common;
+    }
+
+    /**
+     * Automatically matches recursively discovered subtitles to media tracks:
+     * 1) Same subfolder + exact or language-stripped filename stem match.
+     * 2) Cross-folder stem match, preferring closest shared parent directory when duplicate stems exist.
+     * Any unmatched subtitle is preserved in {@code standaloneSubtitles} without loss.
+     */
+    public static SubtitleMatchPlan matchSubtitles(File rootDir, List<File> mediaFiles, List<File> subtitleFiles) {
+        Map<String, List<File>> matched = new LinkedHashMap<>();
+        List<File> standalone = new ArrayList<>();
+        if (subtitleFiles == null || subtitleFiles.isEmpty()) {
+            return new SubtitleMatchPlan(matched, standalone, 0);
+        }
+        if (mediaFiles == null || mediaFiles.isEmpty()) {
+            standalone.addAll(subtitleFiles);
+            return new SubtitleMatchPlan(matched, standalone, 0);
+        }
+
+        int mCount = mediaFiles.size();
+        String[] mediaCanon = new String[mCount];
+        String[] mediaParent = new String[mCount];
+        String[] mediaRelDir = new String[mCount];
+        String[] mediaStem = new String[mCount];
+        boolean[] mediaIsVideo = new boolean[mCount];
+        for (int i = 0; i < mCount; i++) {
+            File mf = mediaFiles.get(i);
+            mediaCanon[i] = safeCanonicalPath(mf);
+            mediaParent[i] = safeCanonicalPath(mf.getParentFile());
+            mediaRelDir[i] = relativeDirSegments(rootDir, mf);
+            mediaStem[i] = stripExtension(mf.getName()).trim().toLowerCase(Locale.ROOT);
+            mediaIsVideo[i] = isVideoExtension(mf.getName());
+        }
+
+        int matchedSubCount = 0;
+        for (File sub : subtitleFiles) {
+            if (sub == null || !sub.isFile()) continue;
+            String subParent = safeCanonicalPath(sub.getParentFile());
+            String subRelDir = relativeDirSegments(rootDir, sub);
+            String subExactStem = stripExtension(sub.getName()).trim().toLowerCase(Locale.ROOT);
+            String subNormStem = normalizeSubtitleStem(sub.getName()).trim().toLowerCase(Locale.ROOT);
+
+            // Pass 1: exact or language-stripped stem match in the SAME subfolder
+            List<Integer> sameDirTargets = new ArrayList<>();
+            for (int i = 0; i < mCount; i++) {
+                if (!subParent.equals(mediaParent[i])) continue;
+                if (mediaStem[i].equals(subExactStem) || (!subNormStem.isEmpty() && mediaStem[i].equals(subNormStem))) {
+                    sameDirTargets.add(i);
+                }
+            }
+
+            List<Integer> chosenTargets = new ArrayList<>();
+            if (!sameDirTargets.isEmpty()) {
+                // Prefer video over audio if both share exact stem in same folder
+                for (int idx : sameDirTargets) {
+                    if (mediaIsVideo[idx]) chosenTargets.add(idx);
+                }
+                if (chosenTargets.isEmpty()) {
+                    chosenTargets.addAll(sameDirTargets);
+                }
+            } else {
+                // Pass 2: cross-folder stem match, scored by closest common directory prefix
+                int bestScore = Integer.MIN_VALUE;
+                List<Integer> bestCandidates = new ArrayList<>();
+                for (int i = 0; i < mCount; i++) {
+                    boolean exact = mediaStem[i].equals(subExactStem);
+                    boolean norm = !subNormStem.isEmpty() && mediaStem[i].equals(subNormStem);
+                    if (!exact && !norm) continue;
+                    int commonDepth = commonDirPrefixDepth(subRelDir, mediaRelDir[i]);
+                    int score = commonDepth * 100 + (mediaIsVideo[i] ? 20 : 0) + (exact ? 5 : 0);
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestCandidates.clear();
+                        bestCandidates.add(i);
+                    } else if (score == bestScore) {
+                        bestCandidates.add(i);
+                    }
+                }
+                chosenTargets.addAll(bestCandidates);
+            }
+
+            if (chosenTargets.isEmpty()) {
+                standalone.add(sub);
+            } else {
+                matchedSubCount++;
+                for (int idx : chosenTargets) {
+                    String key = mediaCanon[idx];
+                    List<File> list = matched.get(key);
+                    if (list == null) {
+                        list = new ArrayList<>();
+                        matched.put(key, list);
+                    }
+                    list.add(sub);
+                }
+            }
+        }
+
+        // Order matched subtitles per track: same folder & Korean subtitles first
+        for (Map.Entry<String, List<File>> entry : matched.entrySet()) {
+            final String mediaDir = safeCanonicalPath(new File(entry.getKey()).getParentFile());
+            Collections.sort(entry.getValue(), (a, b) -> {
+                boolean aSame = mediaDir.equals(safeCanonicalPath(a.getParentFile()));
+                boolean bSame = mediaDir.equals(safeCanonicalPath(b.getParentFile()));
+                if (aSame != bSame) return aSame ? -1 : 1;
+                boolean aKo = isKoreanSubtitleFileName(a.getName());
+                boolean bKo = isKoreanSubtitleFileName(b.getName());
+                if (aKo != bKo) return aKo ? -1 : 1;
+                return a.getAbsolutePath().compareToIgnoreCase(b.getAbsolutePath());
+            });
+        }
+
+        return new SubtitleMatchPlan(matched, standalone, matchedSubCount);
+    }
+
+    public static List<File> findMatchedSubtitlesForTrack(File itemDir, File mediaFile) {
+        if (itemDir == null || mediaFile == null || !itemDir.isDirectory()) {
+            return Collections.emptyList();
+        }
+        List<File> mediaFiles = collectMediaFilesSorted(itemDir);
+        List<File> subFiles = collectSubtitleFilesSorted(itemDir);
+        if (subFiles.isEmpty()) return Collections.emptyList();
+        SubtitleMatchPlan plan = matchSubtitles(itemDir, mediaFiles, subFiles);
+        List<File> found = plan.matchedByMediaCanonicalPath.get(safeCanonicalPath(mediaFile));
+        return found != null ? found : Collections.emptyList();
     }
 
     public static JSONObject buildVaultItemJson(
@@ -628,10 +886,12 @@ public final class KoraMediaVaultManager {
     ) throws Exception {
         ensureNoMediaRecursive(itemDir);
         List<File> mediaFiles = collectMediaFilesSorted(itemDir);
-        if (mediaFiles.isEmpty()) return null;
+        List<File> subtitleFiles = collectSubtitleFilesSorted(itemDir);
+        if (mediaFiles.isEmpty() && subtitleFiles.isEmpty()) return null;
 
         File canonicalRoot = itemDir.getCanonicalFile();
         String rootPrefix = canonicalRoot.getPath() + File.separator;
+        SubtitleMatchPlan subPlan = matchSubtitles(canonicalRoot, mediaFiles, subtitleFiles);
 
         File metaFile = new File(itemDir, ITEM_META_FILE);
         JSONObject diskMeta = new JSONObject();
@@ -648,9 +908,13 @@ public final class KoraMediaVaultManager {
             resolvedTitle = regEntry.optString("title", "");
         }
         if (resolvedTitle.isEmpty()) {
-            resolvedTitle = mediaFiles.size() == 1
-                ? stripExtension(mediaFiles.get(0).getName())
-                : itemDir.getName();
+            if (mediaFiles.size() == 1) {
+                resolvedTitle = stripExtension(mediaFiles.get(0).getName());
+            } else if (mediaFiles.isEmpty() && subtitleFiles.size() == 1) {
+                resolvedTitle = stripExtension(subtitleFiles.get(0).getName());
+            } else {
+                resolvedTitle = itemDir.getName();
+            }
         }
 
         long addedAt = diskMeta.optLong("addedAt", 0L);
@@ -691,6 +955,23 @@ public final class KoraMediaVaultManager {
 
             File koSrt = getKoSrtFileForMedia(mf);
             boolean hasKoSrt = koSrt != null && koSrt.isFile() && koSrt.length() > 0L;
+            List<File> matchedSubs = subPlan.matchedByMediaCanonicalPath.get(abs);
+            JSONArray matchedSubRelArr = new JSONArray();
+            String primarySubRel = "";
+            if (matchedSubs != null) {
+                for (File sf : matchedSubs) {
+                    String sAbs = safeCanonicalPath(sf);
+                    String sRel = sAbs.startsWith(rootPrefix)
+                        ? sAbs.substring(rootPrefix.length()).replace('\\', '/')
+                        : sf.getName();
+                    matchedSubRelArr.put(sRel);
+                    if (primarySubRel.isEmpty()) primarySubRel = sRel;
+                    if (!hasKoSrt && isKoreanSubtitleFileName(sf.getName()) && sf.length() > 0L) {
+                        hasKoSrt = true;
+                        koSrt = sf;
+                    }
+                }
+            }
             if (hasKoSrt) anyKoSrt = true;
 
             String cacheKey = rel + "|" + sz + "|" + mf.lastModified();
@@ -731,10 +1012,34 @@ public final class KoraMediaVaultManager {
             if (hasKoSrt && koSrt != null) {
                 tObj.put("koSrtPath", koSrt.getAbsolutePath());
             }
+            boolean hasExtSub = matchedSubRelArr.length() > 0;
+            tObj.put("hasExternalSubtitle", hasExtSub);
+            if (hasExtSub) {
+                tObj.put("matchedSubtitlePath", primarySubRel);
+                tObj.put("subtitles", matchedSubRelArr);
+            }
             if (trackPositions != null && trackPositions.has(String.valueOf(i))) {
                 tObj.put("resumePositionMs", trackPositions.optLong(String.valueOf(i), 0L));
             }
             tracksArr.put(tObj);
+        }
+
+        JSONArray standaloneSubArr = new JSONArray();
+        for (File sf : subPlan.standaloneSubtitles) {
+            String sAbs = safeCanonicalPath(sf);
+            String sRel = sAbs.startsWith(rootPrefix)
+                ? sAbs.substring(rootPrefix.length()).replace('\\', '/')
+                : sf.getName();
+            long sLen = sf.length();
+            JSONObject sObj = new JSONObject();
+            sObj.put("relPath", sRel);
+            sObj.put("fileName", sf.getName());
+            sObj.put("ext", getExtensionLower(sf.getName()));
+            sObj.put("sizeBytes", sLen);
+            standaloneSubArr.put(sObj);
+        }
+        for (File sf : subtitleFiles) {
+            totalBytes += sf.length();
         }
 
         if (trackMetaDirty) {
@@ -755,6 +1060,13 @@ public final class KoraMediaVaultManager {
         item.put("trackCount", mediaFiles.size());
         item.put("videoCount", videoCount);
         item.put("audioCount", audioCount);
+        item.put("subtitleCount", subtitleFiles.size());
+        item.put("matchedSubtitleCount", subPlan.matchedSubtitleCount);
+        item.put("standaloneSubtitleCount", subPlan.standaloneSubtitles.size());
+        item.put("hasExternalSubtitle", !subtitleFiles.isEmpty());
+        if (standaloneSubArr.length() > 0) {
+            item.put("standaloneSubtitles", standaloneSubArr);
+        }
         item.put("totalSizeBytes", totalBytes);
         item.put("durationSec", primaryTrack != null ? primaryTrack.optDouble("durationSec", 0.0) : 0.0);
         item.put("width", primaryTrack != null ? primaryTrack.optInt("width", 0) : 0);

@@ -19,6 +19,7 @@ import android.os.Looper;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -51,6 +52,7 @@ public class KoraMediaPlaybackService extends Service {
         public final File file;
         public final boolean isAudio;
         public final long initialResumeMs;
+        public final List<File> externalSubtitles;
 
         public QueueTrack(
             String itemId,
@@ -61,6 +63,19 @@ public class KoraMediaPlaybackService extends Service {
             boolean isAudio,
             long initialResumeMs
         ) {
+            this(itemId, trackIndex, title, packTitle, file, isAudio, initialResumeMs, Collections.<File>emptyList());
+        }
+
+        public QueueTrack(
+            String itemId,
+            int trackIndex,
+            String title,
+            String packTitle,
+            File file,
+            boolean isAudio,
+            long initialResumeMs,
+            List<File> externalSubtitles
+        ) {
             this.itemId = itemId;
             this.trackIndex = trackIndex;
             this.title = title;
@@ -68,6 +83,9 @@ public class KoraMediaPlaybackService extends Service {
             this.file = file;
             this.isAudio = isAudio;
             this.initialResumeMs = initialResumeMs;
+            this.externalSubtitles = externalSubtitles != null
+                ? new ArrayList<>(externalSubtitles)
+                : Collections.<File>emptyList();
         }
     }
 
@@ -329,6 +347,20 @@ public class KoraMediaPlaybackService extends Service {
             // and recovered CP949/Shift-JIS UTF-8 characters are converted safely in native vlc_path2uri.
             Media media = new Media(sLibVlc, target.file.getAbsolutePath());
             media.setHWDecoderEnabled(true, false);
+            if (target.externalSubtitles != null && !target.externalSubtitles.isEmpty()) {
+                for (int si = 0; si < target.externalSubtitles.size(); si++) {
+                    File subFile = target.externalSubtitles.get(si);
+                    if (subFile != null && subFile.isFile() && subFile.length() > 0L) {
+                        try {
+                            media.addSlave(new Media.Slave(
+                                Media.Slave.Type.Subtitle,
+                                si == 0 ? 4 : 2,
+                                Uri.fromFile(subFile).toString()
+                            ));
+                        } catch (Throwable ignored) {}
+                    }
+                }
+            }
             sMediaPlayer.setMedia(media);
             media.release();
 

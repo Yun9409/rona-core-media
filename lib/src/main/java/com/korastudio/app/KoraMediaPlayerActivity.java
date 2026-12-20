@@ -389,6 +389,8 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
                             File f = KoraMediaVaultManager.resolveTrackFile(this, refItemId, refTrackIdx, refRel);
                             if (f != null && f.isFile()) {
                                 String tTitle = ref.optString("title", KoraMediaVaultManager.stripExtension(f.getName()));
+                                File refItemDir = KoraMediaVaultManager.resolveVaultItemDir(this, refItemId);
+                                List<File> matchedSubs = KoraMediaVaultManager.findMatchedSubtitlesForTrack(refItemDir, f);
                                 queue.add(new KoraMediaPlaybackService.QueueTrack(
                                     refItemId,
                                     refTrackIdx,
@@ -396,7 +398,8 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
                                     plName,
                                     f,
                                     KoraMediaVaultManager.isAudioExtension(f.getName()),
-                                    0L
+                                    0L,
+                                    matchedSubs
                                 ));
                             }
                         }
@@ -423,11 +426,33 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
                     String packTitle = itemMeta != null ? itemMeta.optString("title", dir.getName()) : dir.getName();
                     JSONArray tracksArr = itemMeta != null ? itemMeta.optJSONArray("tracks") : null;
                     List<File> files = KoraMediaVaultManager.collectMediaFilesSorted(dir);
+                    List<File> subtitleFiles = KoraMediaVaultManager.collectSubtitleFilesSorted(dir);
+                    KoraMediaVaultManager.SubtitleMatchPlan subPlan =
+                        KoraMediaVaultManager.matchSubtitles(dir, files, subtitleFiles);
+                    java.util.Map<String, Integer> nameFreq = new java.util.HashMap<>();
+                    for (File mf : files) {
+                        String key = mf.getName().toLowerCase(java.util.Locale.ROOT);
+                        Integer cnt = nameFreq.get(key);
+                        nameFreq.put(key, cnt == null ? 1 : (cnt + 1));
+                    }
                     for (int i = 0; i < files.size(); i++) {
                         File f = files.get(i);
                         JSONObject tJson = (tracksArr != null && i < tracksArr.length()) ? tracksArr.optJSONObject(i) : null;
                         long resumeMs = tJson != null ? tJson.optLong("resumePositionMs", 0L) : 0L;
-                        String trackTitle = files.size() == 1 ? packTitle : KoraMediaVaultManager.stripExtension(f.getName());
+                        String baseName = KoraMediaVaultManager.stripExtension(f.getName());
+                        Integer dupCount = nameFreq.get(f.getName().toLowerCase(java.util.Locale.ROOT));
+                        String trackTitle;
+                        if (files.size() == 1) {
+                            trackTitle = packTitle;
+                        } else if (dupCount != null && dupCount > 1 && f.getParentFile() != null && !f.getParentFile().equals(dir)) {
+                            trackTitle = f.getParentFile().getName() + " / " + baseName;
+                        } else {
+                            trackTitle = baseName;
+                        }
+                        List<File> matchedSubs = null;
+                        try {
+                            matchedSubs = subPlan.matchedByMediaCanonicalPath.get(f.getCanonicalPath());
+                        } catch (Throwable ignored) {}
                         queue.add(new KoraMediaPlaybackService.QueueTrack(
                             itemId,
                             i,
@@ -435,7 +460,8 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
                             packTitle,
                             f,
                             KoraMediaVaultManager.isAudioExtension(f.getName()),
-                            resumeMs
+                            resumeMs,
+                            matchedSubs
                         ));
                     }
                     int savedResumeTrack = itemMeta != null ? itemMeta.optInt("resumeTrackIndex", 0) : 0;

@@ -26,6 +26,10 @@ dependencies {
     implementation 'org.videolan.android:libvlc-all:3.7.7'
     implementation 'androidx.appcompat:appcompat:1.8.0'
     implementation 'androidx.core:core:1.19.1'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
+    testImplementation files('compile-libs/rona-contract-api.jar')
+    testImplementation files('compile-libs/rona-engine-asr-api.jar')
 }
 
 afterEvaluate {
@@ -35,7 +39,7 @@ afterEvaluate {
                 from components.release
                 groupId = 'com.rona'
                 artifactId = 'rona-core-media'
-                version = project.findProperty('releaseVersion') ?: '1.0.4'
+                version = project.findProperty('releaseVersion') ?: '1.0.5'
             }
         }
         repositories {
