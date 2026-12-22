@@ -121,4 +121,83 @@ public class KoraMediaVaultManagerTest {
         assertFalse(KoraMediaVaultManager.isMediaFile("director_commentary.smi"));
         assertTrue(KoraMediaVaultManager.isSubtitleFile("director_commentary.smi"));
     }
+
+    @Test
+    public void stripsRedundantSingleTopLevelWrapperFolderOnly() {
+        List<String> wrapped = java.util.Arrays.asList(
+            "MyPack/Season1/01.mp4",
+            "MyPack/Season2/01.mp4",
+            "MyPack/Bonus/02.mp4"
+        );
+        String wrapper = KoraMediaVaultManager.computeCommonWrapperFolder(wrapped);
+        assertEquals("MyPack", wrapper);
+        assertEquals("Season1", KoraMediaVaultManager.stripWrapperFolder("MyPack/Season1", wrapper));
+        assertEquals("", KoraMediaVaultManager.stripWrapperFolder("MyPack", wrapper));
+
+        List<String> multiRoot = java.util.Arrays.asList(
+            "Season1/01.mp4",
+            "Season2/01.mp4"
+        );
+        assertEquals("", KoraMediaVaultManager.computeCommonWrapperFolder(multiRoot));
+    }
+
+    @Test
+    public void parsesSrtVttAssAndTranslatesInChunksWithBinarySplitFallback() throws Exception {
+        String vtt = "WEBVTT\n\n00:00:01.200 --> 00:00:03.500 align:center\nHello world\n\n00:00:04.000 --> 00:00:06.000\nSecond line\n";
+        List<KoraMediaSubtitleBatchTranslator.SubtitleCue> vttCues =
+            KoraMediaSubtitleBatchTranslator.parseSubtitleText(vtt, "ep01.vtt");
+        assertEquals(2, vttCues.size());
+        assertEquals(1200L, vttCues.get(0).startMs);
+        assertEquals("Hello world", vttCues.get(0).text);
+        assertFalse(KoraMediaSubtitleBatchTranslator.isLikelyKoreanCues(vttCues));
+
+        String ass = "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            + "Dialogue: 0,0:00:05.50,0:00:08.00,Default,,0,0,0,,{\\i1}Good morning\\Nfriend\n";
+        List<KoraMediaSubtitleBatchTranslator.SubtitleCue> assCues =
+            KoraMediaSubtitleBatchTranslator.parseSubtitleText(ass, "ep01.ass");
+        assertEquals(1, assCues.size());
+        assertEquals(5500L, assCues.get(0).startMs);
+        assertEquals("Good morning\nfriend", assCues.get(0).text);
+
+        // Test chunk translation with forced parse failure on 4-cue batch -> safe binary split fallback
+        List<KoraMediaSubtitleBatchTranslator.SubtitleCue> batchCues = java.util.Arrays.asList(
+            new KoraMediaSubtitleBatchTranslator.SubtitleCue(0, 1000, "Line one"),
+            new KoraMediaSubtitleBatchTranslator.SubtitleCue(1000, 2000, "이미 한국어 자막입니다"),
+            new KoraMediaSubtitleBatchTranslator.SubtitleCue(2000, 3000, "Line three"),
+            new KoraMediaSubtitleBatchTranslator.SubtitleCue(3000, 4000, "Line four"),
+            new KoraMediaSubtitleBatchTranslator.SubtitleCue(4000, 5000, "Line five")
+        );
+        java.util.concurrent.atomic.AtomicInteger callCount = new java.util.concurrent.atomic.AtomicInteger(0);
+        List<KoraMediaSubtitleBatchTranslator.SubtitleCue> translated =
+            KoraMediaSubtitleBatchTranslator.translateCuesInChunks(
+                batchCues,
+                4,
+                500,
+                (sys, user, maxTok) -> {
+                    int n = callCount.incrementAndGet();
+                    if (n == 1) {
+                        // Malformed response for 4-line chunk triggers binary split into 2+2
+                        return "unnumbered broken response";
+                    }
+                    StringBuilder sb = new StringBuilder();
+                    String[] ls = user.split("\n");
+                    for (int i = 0; i < ls.length; i++) {
+                        sb.append("[").append(i + 1).append("] 번역:").append(ls[i].replaceFirst("^\\[\\d+\\]\\s*", "")).append("\n");
+                    }
+                    return sb.toString();
+                },
+                new java.util.concurrent.atomic.AtomicBoolean(false),
+                0,
+                null
+            );
+
+        assertEquals(5, translated.size());
+        assertEquals("번역:Line one", translated.get(0).text);
+        assertEquals("이미 한국어 자막입니다", translated.get(1).text);
+        assertEquals("번역:Line three", translated.get(2).text);
+        assertEquals("번역:Line four", translated.get(3).text);
+        assertEquals("번역:Line five", translated.get(4).text);
+        assertTrue(KoraMediaSubtitleBatchTranslator.isLikelyKoreanCues(translated));
+        assertTrue(KoraMediaSubtitleBatchTranslator.buildStandardSrtContent(translated).contains("00:00:02,000 --> 00:00:03,000"));
+    }
 }

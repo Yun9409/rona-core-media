@@ -32,6 +32,11 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -267,6 +272,56 @@ public final class KoraMediaVaultManager {
             }
         }
         return stem;
+    }
+
+    public static boolean isKoreanSubtitleFileNamePublic(String fileName) {
+        return isKoreanSubtitleFileName(fileName);
+    }
+
+    public static boolean isTranslatableSubtitleFile(String fileName) {
+        String ext = getExtensionLower(fileName);
+        return "srt".equals(ext) || "vtt".equals(ext) || "ass".equals(ext) || "ssa".equals(ext);
+    }
+
+    /**
+     * Computes a redundant single top-level wrapper directory shared by all relative paths
+     * (e.g. ZIP archives extracted as "PackTitle/Season1/01.mp4"), returning "" if files sit at root
+     * or span multiple top-level folders.
+     */
+    public static String computeCommonWrapperFolder(List<String> relPaths) {
+        if (relPaths == null || relPaths.isEmpty()) return "";
+        String candidate = null;
+        for (String rel : relPaths) {
+            if (rel == null || rel.isEmpty()) return "";
+            String norm = rel.replace('\\', '/');
+            int slash = norm.indexOf('/');
+            if (slash <= 0) return "";
+            String top = norm.substring(0, slash);
+            if (candidate == null) {
+                candidate = top;
+            } else if (!candidate.equals(top)) {
+                return "";
+            }
+        }
+        return candidate != null ? candidate : "";
+    }
+
+    public static String extractDirPath(String relPath) {
+        if (relPath == null || relPath.isEmpty()) return "";
+        String norm = relPath.replace('\\', '/');
+        int slash = norm.lastIndexOf('/');
+        return slash > 0 ? norm.substring(0, slash) : "";
+    }
+
+    public static String stripWrapperFolder(String dirPath, String wrapperFolder) {
+        if (dirPath == null || dirPath.isEmpty()) return "";
+        if (wrapperFolder == null || wrapperFolder.isEmpty()) return dirPath;
+        if (dirPath.equals(wrapperFolder)) return "";
+        String prefix = wrapperFolder + "/";
+        if (dirPath.startsWith(prefix)) {
+            return dirPath.substring(prefix.length());
+        }
+        return dirPath;
     }
 
     private static boolean isKoreanSubtitleFileName(String fileName) {
@@ -936,13 +991,30 @@ public final class KoraMediaVaultManager {
         int audioCount = 0;
         long totalBytes = 0L;
         boolean anyKoSrt = false;
+        int translatableTrackCount = 0;
+        int koSubtitleTrackCount = 0;
         File firstVideo = null;
         JSONArray tracksArr = new JSONArray();
 
+        List<String> allTrackRelPaths = new ArrayList<>(mediaFiles.size());
         for (int i = 0; i < mediaFiles.size(); i++) {
             File mf = mediaFiles.get(i).getCanonicalFile();
             String abs = mf.getPath();
             String rel = abs.startsWith(rootPrefix) ? abs.substring(rootPrefix.length()).replace('\\', '/') : mf.getName();
+            allTrackRelPaths.add(rel);
+        }
+        String commonWrapper = computeCommonWrapperFolder(allTrackRelPaths);
+        Set<String> distinctSubfolders = new HashSet<>();
+
+        for (int i = 0; i < mediaFiles.size(); i++) {
+            File mf = mediaFiles.get(i).getCanonicalFile();
+            String abs = mf.getPath();
+            String rel = allTrackRelPaths.get(i);
+            String diskFolderPath = extractDirPath(rel);
+            String displayFolderPath = stripWrapperFolder(diskFolderPath, commonWrapper);
+            if (!displayFolderPath.isEmpty()) {
+                distinctSubfolders.add(displayFolderPath);
+            }
             boolean isVid = isVideoExtension(mf.getName());
             if (isVid) {
                 videoCount++;
@@ -958,6 +1030,8 @@ public final class KoraMediaVaultManager {
             List<File> matchedSubs = subPlan.matchedByMediaCanonicalPath.get(abs);
             JSONArray matchedSubRelArr = new JSONArray();
             String primarySubRel = "";
+            boolean hasTranslatableExtSub = false;
+            File primaryNonKoSubFile = null;
             if (matchedSubs != null) {
                 for (File sf : matchedSubs) {
                     String sAbs = safeCanonicalPath(sf);
@@ -966,13 +1040,29 @@ public final class KoraMediaVaultManager {
                         : sf.getName();
                     matchedSubRelArr.put(sRel);
                     if (primarySubRel.isEmpty()) primarySubRel = sRel;
-                    if (!hasKoSrt && isKoreanSubtitleFileName(sf.getName()) && sf.length() > 0L) {
+                    boolean isKoNamed = isKoreanSubtitleFileName(sf.getName());
+                    if (!hasKoSrt && isKoNamed && sf.length() > 0L) {
                         hasKoSrt = true;
                         koSrt = sf;
                     }
+                    if (isTranslatableSubtitleFile(sf.getName()) && sf.length() > 0L) {
+                        hasTranslatableExtSub = true;
+                        if (!isKoNamed && primaryNonKoSubFile == null) {
+                            primaryNonKoSubFile = sf;
+                        }
+                    }
                 }
             }
+            boolean subtitleIsKorean = hasKoSrt;
+            if (!subtitleIsKorean && primaryNonKoSubFile != null) {
+                subtitleIsKorean = isSubtitleSampleLikelyKorean(primaryNonKoSubFile);
+            }
             if (hasKoSrt) anyKoSrt = true;
+            if (subtitleIsKorean) {
+                koSubtitleTrackCount++;
+            } else if (hasTranslatableExtSub) {
+                translatableTrackCount++;
+            }
 
             String cacheKey = rel + "|" + sz + "|" + mf.lastModified();
             JSONObject tm = cachedTrackMeta.optJSONObject(cacheKey);
@@ -1001,6 +1091,8 @@ public final class KoraMediaVaultManager {
             JSONObject tObj = new JSONObject();
             tObj.put("index", i);
             tObj.put("relPath", rel);
+            tObj.put("folderPath", displayFolderPath);
+            tObj.put("diskFolderPath", diskFolderPath);
             tObj.put("fileName", mf.getName());
             tObj.put("mediaKind", isVid ? "video" : "audio");
             tObj.put("mimeType", guessMediaMimeType(mf.getName()));
@@ -1009,6 +1101,8 @@ public final class KoraMediaVaultManager {
             tObj.put("width", w);
             tObj.put("height", h);
             tObj.put("hasKoSrt", hasKoSrt);
+            tObj.put("subtitleIsKorean", subtitleIsKorean);
+            tObj.put("hasTranslatableSubtitle", hasTranslatableExtSub);
             if (hasKoSrt && koSrt != null) {
                 tObj.put("koSrtPath", koSrt.getAbsolutePath());
             }
@@ -1075,6 +1169,13 @@ public final class KoraMediaVaultManager {
             item.put("thumbDataUrl", thumbDataUrl);
         }
         item.put("hasKoSrt", anyKoSrt);
+        item.put("hasSubfolders", !distinctSubfolders.isEmpty());
+        item.put("subfolderCount", distinctSubfolders.size());
+        item.put("translatableTrackCount", translatableTrackCount);
+        item.put("koSubtitleTrackCount", koSubtitleTrackCount);
+        if (!commonWrapper.isEmpty()) {
+            item.put("commonWrapperFolder", commonWrapper);
+        }
         if (regEntry != null) {
             if (regEntry.has("resumeTrackIndex")) item.put("resumeTrackIndex", regEntry.optInt("resumeTrackIndex", 0));
             if (regEntry.has("resumePositionMs")) item.put("resumePositionMs", regEntry.optLong("resumePositionMs", 0L));
@@ -1763,6 +1864,80 @@ public final class KoraMediaVaultManager {
 
     public static String readUtf8File(File file) throws IOException {
         return new String(readFileBytes(file), StandardCharsets.UTF_8);
+    }
+
+    public static String readSubtitleTextWithCharsetFallback(File file) throws IOException {
+        byte[] bytes = readFileBytes(file);
+        return decodeSubtitleBytes(bytes);
+    }
+
+    private static boolean isSubtitleSampleLikelyKorean(File file) {
+        if (file == null || !file.isFile() || file.length() <= 0L) return false;
+        try {
+            int maxBytes = (int) Math.min(file.length(), 6144L);
+            byte[] sample = new byte[maxBytes];
+            try (FileInputStream fis = new FileInputStream(file)) {
+                int read = 0;
+                while (read < maxBytes) {
+                    int n = fis.read(sample, read, maxBytes - read);
+                    if (n <= 0) break;
+                    read += n;
+                }
+                if (read < maxBytes) {
+                    sample = Arrays.copyOf(sample, read);
+                }
+            }
+            String decoded = decodeSubtitleBytes(sample);
+            List<KoraMediaSubtitleBatchTranslator.SubtitleCue> cues =
+                KoraMediaSubtitleBatchTranslator.parseSubtitleText(decoded, file.getName());
+            if (!cues.isEmpty()) {
+                return KoraMediaSubtitleBatchTranslator.isLikelyKoreanCues(cues);
+            }
+            int hangul = 0;
+            int letters = 0;
+            for (int i = 0; i < decoded.length(); i++) {
+                char c = decoded.charAt(i);
+                if (Character.isLetter(c)) {
+                    letters++;
+                    if ((c >= 0xAC00 && c <= 0xD7A3) || (c >= 0x1100 && c <= 0x11FF) || (c >= 0x3130 && c <= 0x318F)) {
+                        hangul++;
+                    }
+                }
+            }
+            return letters > 0 && ((double) hangul / (double) letters) >= 0.25;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static String decodeSubtitleBytes(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) return "";
+        if (bytes.length >= 3 && (bytes[0] & 0xFF) == 0xEF && (bytes[1] & 0xFF) == 0xBB && (bytes[2] & 0xFF) == 0xBF) {
+            return new String(bytes, 3, bytes.length - 3, StandardCharsets.UTF_8);
+        }
+        if (bytes.length >= 2 && (bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xFE) {
+            return new String(bytes, 2, bytes.length - 2, StandardCharsets.UTF_16LE);
+        }
+        if (bytes.length >= 2 && (bytes[0] & 0xFF) == 0xFE && (bytes[1] & 0xFF) == 0xFF) {
+            return new String(bytes, 2, bytes.length - 2, StandardCharsets.UTF_16BE);
+        }
+        try {
+            CharsetDecoder utf8 = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT);
+            return utf8.decode(ByteBuffer.wrap(bytes)).toString();
+        } catch (CharacterCodingException ignored) {
+            for (String csName : new String[] { "x-windows-949", "MS932", "GBK", "Big5" }) {
+                try {
+                    Charset cs = Charset.forName(csName);
+                    CharsetDecoder dec = cs.newDecoder()
+                        .onMalformedInput(CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(CodingErrorAction.REPORT);
+                    return dec.decode(ByteBuffer.wrap(bytes)).toString();
+                } catch (Throwable ignored2) {}
+            }
+            return new String(bytes, StandardCharsets.UTF_8);
+        }
     }
 
     private static byte[] readFileBytes(File file) throws IOException {
