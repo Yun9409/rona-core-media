@@ -107,6 +107,10 @@ public class KoraMediaPlaybackService extends Service {
     private static LibVLC sLibVlc = null;
     private static MediaPlayer sMediaPlayer = null;
     private static KoraMediaSubtitleEngine sSubtitleEngine = null;
+    private static volatile File sActiveStaticSrtFile = null;
+    private static volatile List<KoraMediaSubtitleEngine.SrtCue> sActiveStaticSrtCues = new ArrayList<>();
+    private static volatile boolean sStaticSrtDisplayEnabled = true;
+    private static volatile boolean sDesiredKoSubtitle = false;
     private static final List<QueueTrack> sQueue = new ArrayList<>();
     private static int sCurrentIndex = 0;
     private static boolean sBackgroundPlayEnabled = false;
@@ -234,6 +238,97 @@ public class KoraMediaPlaybackService extends Service {
         return sSubtitleEngine;
     }
 
+    public static boolean hasActiveStaticSrt() {
+        return sActiveStaticSrtFile != null && !sActiveStaticSrtCues.isEmpty();
+    }
+
+    public static String getActiveStaticSrtName() {
+        File f = sActiveStaticSrtFile;
+        return f != null ? f.getName() : "";
+    }
+
+    public static boolean isEffectiveSubtitleEnabled() {
+        if (hasActiveStaticSrt()) {
+            return sStaticSrtDisplayEnabled;
+        }
+        return sSubtitleEngine != null && sSubtitleEngine.isEnabled();
+    }
+
+    public static boolean toggleSubtitles() {
+        if (hasActiveStaticSrt()) {
+            sStaticSrtDisplayEnabled = !sStaticSrtDisplayEnabled;
+            if (sSubtitleEngine != null) {
+                sSubtitleEngine.setEnabled(false);
+            }
+            return sStaticSrtDisplayEnabled;
+        }
+        sDesiredKoSubtitle = !sDesiredKoSubtitle;
+        if (sSubtitleEngine != null) {
+            sSubtitleEngine.setEnabled(sDesiredKoSubtitle);
+        }
+        return sDesiredKoSubtitle;
+    }
+
+    public static String findActiveSubtitleTextAt(long positionMs) {
+        if (hasActiveStaticSrt()) {
+            if (!sStaticSrtDisplayEnabled) return "";
+            List<KoraMediaSubtitleEngine.SrtCue> cues = sActiveStaticSrtCues;
+            for (int i = 0; i < cues.size(); i++) {
+                KoraMediaSubtitleEngine.SrtCue cue = cues.get(i);
+                if (positionMs >= cue.startMs && positionMs <= cue.endMs + 180L) {
+                    return cue.text;
+                }
+            }
+            return "";
+        }
+        if (sSubtitleEngine != null && sSubtitleEngine.isEnabled()) {
+            return sSubtitleEngine.findSubtitleTextAt(positionMs);
+        }
+        return "";
+    }
+
+    private static File findExistingSrtForTrack(QueueTrack track) {
+        if (track == null || track.file == null) return null;
+        File koSrt = KoraMediaVaultManager.getKoSrtFileForMedia(track.file);
+        if (koSrt != null && koSrt.isFile() && koSrt.length() > 0L) {
+            return koSrt;
+        }
+        File parent = track.file.getParentFile();
+        if (parent != null) {
+            String base = KoraMediaVaultManager.stripExtension(track.file.getName());
+            File sameBaseSrt = new File(parent, base + ".srt");
+            if (sameBaseSrt.isFile() && sameBaseSrt.length() > 0L) {
+                return sameBaseSrt;
+            }
+        }
+        if (track.externalSubtitles != null && !track.externalSubtitles.isEmpty()) {
+            File firstSrt = null;
+            for (int i = 0; i < track.externalSubtitles.size(); i++) {
+                File sub = track.externalSubtitles.get(i);
+                if (sub == null || !sub.isFile() || sub.length() <= 0L) continue;
+                String lower = sub.getName().toLowerCase(java.util.Locale.ROOT);
+                if (!lower.endsWith(".srt")) continue;
+                if (lower.endsWith(".ko.srt") || lower.endsWith(".kor.srt") || lower.endsWith(".kr.srt")) {
+                    return sub;
+                }
+                if (firstSrt == null) {
+                    firstSrt = sub;
+                }
+            }
+            if (firstSrt != null) return firstSrt;
+        }
+        return null;
+    }
+
+    private static boolean isSameCanonicalFile(File a, File b) {
+        if (a == null || b == null) return false;
+        try {
+            return a.getCanonicalPath().equals(b.getCanonicalPath());
+        } catch (Throwable ignored) {
+            return a.getAbsolutePath().equals(b.getAbsolutePath());
+        }
+    }
+
     public static MediaPlayer getMediaPlayer() {
         return sMediaPlayer;
     }
@@ -317,9 +412,8 @@ public class KoraMediaPlaybackService extends Service {
         if (initialVideoLayout != null) {
             attachVideoSurface(initialVideoLayout);
         }
-        if (sSubtitleEngine != null) {
-            sSubtitleEngine.setEnabled(enableKoSubtitle);
-        }
+        sDesiredKoSubtitle = enableKoSubtitle;
+        sStaticSrtDisplayEnabled = true;
         playTrackAtIndex(ctx, sCurrentIndex, overrideStartPosMs);
         if (sBackgroundPlayEnabled) {
             startOrRefreshForegroundService(ctx);
@@ -343,6 +437,26 @@ public class KoraMediaPlaybackService extends Service {
         sPendingSeekAfterStartMs = resumeMs > 1000L ? resumeMs : -1L;
 
         try {
+            File existingSrt = findExistingSrtForTrack(target);
+            List<KoraMediaSubtitleEngine.SrtCue> parsedStaticCues = new ArrayList<>();
+            if (existingSrt != null) {
+                try {
+                    String rawSrt = KoraMediaVaultManager.readUtf8File(existingSrt);
+                    parsedStaticCues = KoraMediaSubtitleEngine.parseSrtText(rawSrt);
+                } catch (Throwable ignored) {
+                    parsedStaticCues = new ArrayList<>();
+                }
+            }
+            final boolean useStaticSrt = existingSrt != null && !parsedStaticCues.isEmpty();
+            if (useStaticSrt) {
+                sActiveStaticSrtFile = existingSrt;
+                sActiveStaticSrtCues = parsedStaticCues;
+                sStaticSrtDisplayEnabled = true;
+            } else {
+                sActiveStaticSrtFile = null;
+                sActiveStaticSrtCues = new ArrayList<>();
+            }
+
             // Use filesystem path constructor (libvlc_media_new_path) so '#' / '?' / '%' / brackets
             // and recovered CP949/Shift-JIS UTF-8 characters are converted safely in native vlc_path2uri.
             Media media = new Media(sLibVlc, target.file.getAbsolutePath());
@@ -351,6 +465,9 @@ public class KoraMediaPlaybackService extends Service {
                 for (int si = 0; si < target.externalSubtitles.size(); si++) {
                     File subFile = target.externalSubtitles.get(si);
                     if (subFile != null && subFile.isFile() && subFile.length() > 0L) {
+                        if (useStaticSrt && isSameCanonicalFile(subFile, existingSrt)) {
+                            continue;
+                        }
                         try {
                             media.addSlave(new Media.Slave(
                                 Media.Slave.Type.Subtitle,
@@ -365,9 +482,22 @@ public class KoraMediaPlaybackService extends Service {
             media.release();
 
             if (sSubtitleEngine != null) {
-                sSubtitleEngine.bindMediaFile(target.file, 0L);
-                if (resumeMs > 0L) {
-                    sSubtitleEngine.notifySeek(resumeMs);
+                if (useStaticSrt) {
+                    // Existing .srt found: display immediately without audio extraction, ASR, or auto-translation.
+                    sSubtitleEngine.setEnabled(false);
+                    final String statusMsg = "기존 SRT 자막 사용: " + existingSrt.getName();
+                    MAIN_HANDLER.post(() -> {
+                        for (SessionObserver o : OBSERVERS) {
+                            o.onSubtitleStatus(statusMsg, false, false);
+                            o.onSubtitleCueChanged();
+                        }
+                    });
+                } else {
+                    sSubtitleEngine.setEnabled(sDesiredKoSubtitle);
+                    sSubtitleEngine.bindMediaFile(target.file, 0L);
+                    if (resumeMs > 0L) {
+                        sSubtitleEngine.notifySeek(resumeMs);
+                    }
                 }
             }
 
@@ -590,7 +720,7 @@ public class KoraMediaPlaybackService extends Service {
                 o.put("positionMs", Math.max(0L, sMediaPlayer.getTime()));
                 o.put("durationMs", Math.max(0L, sMediaPlayer.getLength()));
                 o.put("rate", (double) sMediaPlayer.getRate());
-                o.put("koSubtitleActive", sSubtitleEngine != null && sSubtitleEngine.isEnabled());
+                o.put("koSubtitleActive", isEffectiveSubtitleEnabled());
             }
         } catch (Exception ignored) {}
         return o;
@@ -603,6 +733,10 @@ public class KoraMediaPlaybackService extends Service {
             sQueue.clear();
             sCurrentIndex = 0;
             sBackgroundPlayEnabled = false;
+            sActiveStaticSrtFile = null;
+            sActiveStaticSrtCues = new ArrayList<>();
+            sStaticSrtDisplayEnabled = true;
+            sDesiredKoSubtitle = false;
             if (sSubtitleEngine != null) {
                 sSubtitleEngine.shutdownOnPlayerExit();
                 sSubtitleEngine = null;

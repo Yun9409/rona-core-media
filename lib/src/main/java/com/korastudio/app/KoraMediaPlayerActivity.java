@@ -2056,15 +2056,17 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
     }
 
     private void toggleKoreanSubtitles() {
-        KoraMediaSubtitleEngine sub = KoraMediaPlaybackService.getSubtitleEngine();
-        if (sub == null) return;
-        boolean next = !sub.isEnabled();
-        sub.setEnabled(next);
-        try {
-            KoraMediaVaultManager.saveSettingsPatch(this, new JSONObject().put("koSubtitleEnabled", next));
-        } catch (Exception ignored) {}
+        boolean hasStaticSrt = KoraMediaPlaybackService.hasActiveStaticSrt();
+        boolean next = KoraMediaPlaybackService.toggleSubtitles();
+        if (!hasStaticSrt) {
+            try {
+                KoraMediaVaultManager.saveSettingsPatch(this, new JSONObject().put("koSubtitleEnabled", next));
+            } catch (Exception ignored) {}
+        }
         if (!next) {
             koSubtitleView.setVisibility(View.GONE);
+        } else {
+            syncProgressAndSubtitles();
         }
         syncControlChips();
         scheduleAutoHideControls();
@@ -2195,9 +2197,11 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
     }
 
     private void syncControlChips() {
-        KoraMediaSubtitleEngine sub = KoraMediaPlaybackService.getSubtitleEngine();
-        boolean subOn = sub != null && sub.isEnabled();
-        subToggleChip.setText(subOn ? "한글자막 ON" : "한글자막 OFF");
+        boolean hasStaticSrt = KoraMediaPlaybackService.hasActiveStaticSrt();
+        boolean subOn = KoraMediaPlaybackService.isEffectiveSubtitleEnabled();
+        subToggleChip.setText(hasStaticSrt
+            ? (subOn ? "SRT 자막 ON" : "SRT 자막 OFF")
+            : (subOn ? "한글자막 ON" : "한글자막 OFF"));
         setTextViewStartIcon(subToggleChip, R.drawable.ic_player_subtitles, 16, subOn ? COLOR_ICON_ACTIVE_BLUE : COLOR_ICON_DEFAULT);
         subToggleChip.setBackground(makeRoundedBg(
             subOn ? Color.parseColor("#E60284C7") : Color.parseColor("#991E293B"),
@@ -2370,7 +2374,17 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
         }
 
         KoraMediaSubtitleEngine sub = KoraMediaPlaybackService.getSubtitleEngine();
-        if (sub != null && sub.isEnabled()) {
+        if (KoraMediaPlaybackService.hasActiveStaticSrt()) {
+            String cueText = KoraMediaPlaybackService.findActiveSubtitleTextAt(pos);
+            if (cueText != null && !cueText.isEmpty()) {
+                koSubtitleView.setText(cueText);
+                if (koSubtitleView.getVisibility() != View.VISIBLE) {
+                    koSubtitleView.setVisibility(View.VISIBLE);
+                }
+            } else if (koSubtitleView.getVisibility() == View.VISIBLE) {
+                koSubtitleView.setVisibility(View.GONE);
+            }
+        } else if (sub != null && sub.isEnabled()) {
             sub.updatePlaybackPosition(pos);
             if (dur > 0L) sub.updateDurationMs(dur);
             String cueText = sub.findSubtitleTextAt(pos);
