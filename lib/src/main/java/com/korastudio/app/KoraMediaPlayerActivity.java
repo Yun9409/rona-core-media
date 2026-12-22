@@ -146,6 +146,7 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
     private ProgressBar subtitleStatusSpinner;
     private ImageView subtitleStatusIcon;
     private TextView subtitleStatusText;
+    private TextView subtitleStatusStopBtn;
     private TextView speedHoldBadge;
 
     // Center & Side Gesture HUDs
@@ -171,6 +172,7 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
     private TextView tracksBtn;
     private TextView rotateChip;
     private TextView subToggleChip;
+    private TextView srtTranslateChip;
     private TextView bgToggleChip;
     private TextView aspectChip;
     private TextView speedChip;
@@ -831,6 +833,25 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
         subTextLp.setMarginStart(dp(6));
         subtitleStatusBadge.addView(subtitleStatusText, subTextLp);
 
+        subtitleStatusStopBtn = new TextView(this);
+        subtitleStatusStopBtn.setText("중지");
+        subtitleStatusStopBtn.setTextColor(Color.parseColor("#FECDD3"));
+        subtitleStatusStopBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        subtitleStatusStopBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        subtitleStatusStopBtn.setPadding(dp(8), dp(3), dp(8), dp(3));
+        subtitleStatusStopBtn.setBackground(makeRoundedBg(Color.parseColor("#99BE123C"), dp(999), Color.parseColor("#66FDA4AF"), dp(1)));
+        subtitleStatusStopBtn.setVisibility(View.GONE);
+        subtitleStatusStopBtn.setOnClickListener(v -> {
+            KoraMediaPlaybackService.cancelStaticSrtTranslation();
+            syncControlChips();
+        });
+        LinearLayout.LayoutParams subStopLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        subStopLp.setMarginStart(dp(8));
+        subtitleStatusBadge.addView(subtitleStatusStopBtn, subStopLp);
+
         LinearLayout.LayoutParams subStatusLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1273,6 +1294,11 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
         subToggleChip = makeIconChipButton(R.drawable.ic_player_subtitles, "한글자막 OFF", false);
         subToggleChip.setOnClickListener(v -> toggleKoreanSubtitles());
         bottomPrimaryRow.addView(subToggleChip);
+
+        srtTranslateChip = makeIconChipButton(R.drawable.ic_player_subtitles, "한국어 번역", false);
+        srtTranslateChip.setVisibility(View.GONE);
+        srtTranslateChip.setOnClickListener(v -> handleStaticSrtTranslateClick());
+        bottomPrimaryRow.addView(srtTranslateChip);
 
         speedChip = makeIconChipButton(R.drawable.ic_player_speed, "1.0x", false);
         speedChip.setOnClickListener(v -> cyclePlaybackSpeed());
@@ -2072,6 +2098,16 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
         scheduleAutoHideControls();
     }
 
+    private void handleStaticSrtTranslateClick() {
+        if (KoraMediaPlaybackService.isStaticSrtTranslating()) {
+            KoraMediaPlaybackService.cancelStaticSrtTranslation();
+        } else {
+            KoraMediaPlaybackService.startStaticSrtKoreanTranslation(this);
+        }
+        syncControlChips();
+        scheduleAutoHideControls();
+    }
+
     private void toggleBackgroundPlay() {
         boolean next = !KoraMediaPlaybackService.isBackgroundPlayEnabled();
         KoraMediaPlaybackService.setBackgroundPlayEnabled(this, next);
@@ -2209,6 +2245,40 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
             subOn ? Color.parseColor("#667DD3FC") : Color.parseColor("#33FFFFFF"),
             dp(1)
         ));
+
+        boolean srtTranslating = KoraMediaPlaybackService.isStaticSrtTranslating();
+        boolean canTranslateSrt = KoraMediaPlaybackService.canTranslateActiveStaticSrt();
+        if (srtTranslateChip != null) {
+            int nextVis = (srtTranslating || canTranslateSrt) ? View.VISIBLE : View.GONE;
+            boolean visChanged = srtTranslateChip.getVisibility() != nextVis;
+            srtTranslateChip.setVisibility(nextVis);
+            if (srtTranslating) {
+                int pct = KoraMediaPlaybackService.getStaticSrtTranslatePercent();
+                srtTranslateChip.setText(pct > 0 ? ("번역 중지 " + pct + "%") : "번역 중지");
+                setTextViewStartIcon(srtTranslateChip, R.drawable.ic_player_close, 15, Color.parseColor("#FECDD3"));
+                srtTranslateChip.setBackground(makeRoundedBg(
+                    Color.parseColor("#D9BE123C"),
+                    dp(999),
+                    Color.parseColor("#66FDA4AF"),
+                    dp(1)
+                ));
+            } else if (canTranslateSrt) {
+                srtTranslateChip.setText("한국어 번역");
+                setTextViewStartIcon(srtTranslateChip, R.drawable.ic_player_subtitles, 16, COLOR_ICON_ACCENT);
+                srtTranslateChip.setBackground(makeRoundedBg(
+                    Color.parseColor("#CC0F172A"),
+                    dp(999),
+                    Color.parseColor("#8838BDF8"),
+                    dp(1)
+                ));
+            }
+            if (visChanged && bottomPrimaryRow != null) {
+                bottomPrimaryRow.resetStyleCache();
+            }
+        }
+        if (subtitleStatusStopBtn != null) {
+            subtitleStatusStopBtn.setVisibility(srtTranslating ? View.VISIBLE : View.GONE);
+        }
 
         boolean bgOn = KoraMediaPlaybackService.isBackgroundPlayEnabled();
         bgToggleChip.setText(bgOn ? "백그라운드 ON" : "백그라운드");
@@ -2450,7 +2520,13 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
                 }
             }
             subtitleStatusText.setText(statusText);
+            if (subtitleStatusStopBtn != null) {
+                subtitleStatusStopBtn.setVisibility(
+                    KoraMediaPlaybackService.isStaticSrtTranslating() ? View.VISIBLE : View.GONE
+                );
+            }
             subtitleStatusBadge.setVisibility(View.VISIBLE);
+            syncControlChips();
             uiHandler.removeCallbacks(hideSubStatusRunnable);
             if (!busy) {
                 uiHandler.postDelayed(hideSubStatusRunnable, error ? 6000L : 3200L);
@@ -2463,6 +2539,7 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) return;
             syncProgressAndSubtitles();
+            syncControlChips();
         });
     }
 

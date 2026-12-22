@@ -39,7 +39,7 @@ afterEvaluate {
                 from components.release
                 groupId = 'com.rona'
                 artifactId = 'rona-core-media'
-                version = project.findProperty('releaseVersion') ?: '1.0.6'
+                version = project.findProperty('releaseVersion') ?: '1.0.7'
             }
         }
         repositories {

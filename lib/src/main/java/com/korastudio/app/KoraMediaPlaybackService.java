@@ -16,14 +16,26 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.json.JSONArray;
 import org.json.JSONObject;
 import org.videolan.libvlc.LibVLC;
 import org.videolan.libvlc.Media;
@@ -109,7 +121,14 @@ public class KoraMediaPlaybackService extends Service {
     private static KoraMediaSubtitleEngine sSubtitleEngine = null;
     private static volatile File sActiveStaticSrtFile = null;
     private static volatile List<KoraMediaSubtitleEngine.SrtCue> sActiveStaticSrtCues = new ArrayList<>();
+    private static volatile boolean sActiveStaticSrtIsKorean = false;
     private static volatile boolean sStaticSrtDisplayEnabled = true;
+    private static volatile boolean sStaticSrtTranslating = false;
+    private static volatile int sStaticSrtTranslateDone = 0;
+    private static volatile int sStaticSrtTranslateTotal = 0;
+    private static final AtomicInteger sStaticSrtTranslateGen = new AtomicInteger(0);
+    private static volatile AtomicBoolean sStaticSrtCancelFlag = null;
+    private static volatile Thread sStaticSrtTranslateThread = null;
     private static volatile boolean sDesiredKoSubtitle = false;
     private static final List<QueueTrack> sQueue = new ArrayList<>();
     private static int sCurrentIndex = 0;
@@ -247,6 +266,510 @@ public class KoraMediaPlaybackService extends Service {
         return f != null ? f.getName() : "";
     }
 
+    public static boolean isActiveStaticSrtKorean() {
+        return sActiveStaticSrtIsKorean;
+    }
+
+    public static boolean isStaticSrtTranslating() {
+        return sStaticSrtTranslating;
+    }
+
+    public static int getStaticSrtTranslatePercent() {
+        int total = sStaticSrtTranslateTotal;
+        if (total <= 0) return 0;
+        int done = Math.max(0, Math.min(total, sStaticSrtTranslateDone));
+        return (int) ((done * 100L) / total);
+    }
+
+    public static boolean canTranslateActiveStaticSrt() {
+        return hasActiveStaticSrt() && !sActiveStaticSrtIsKorean;
+    }
+
+    public static void cancelStaticSrtTranslation() {
+        boolean wasRunning = sStaticSrtTranslating;
+        cancelStaticSrtTranslationQuietly();
+        if (wasRunning) {
+            emitStaticSrtStatus("자막 번역을 중지했습니다", false, false);
+        }
+    }
+
+    private static void cancelStaticSrtTranslationQuietly() {
+        sStaticSrtTranslateGen.incrementAndGet();
+        AtomicBoolean flag = sStaticSrtCancelFlag;
+        if (flag != null) {
+            flag.set(true);
+        }
+        Thread t = sStaticSrtTranslateThread;
+        if (t != null) {
+            t.interrupt();
+        }
+        sStaticSrtTranslating = false;
+        sStaticSrtTranslateDone = 0;
+        sStaticSrtTranslateTotal = 0;
+        sStaticSrtTranslateThread = null;
+    }
+
+    public static boolean startStaticSrtKoreanTranslation(Context ctx) {
+        if (sStaticSrtTranslating) return false;
+        if (!hasActiveStaticSrt() || sActiveStaticSrtIsKorean) return false;
+
+        final Context effCtx = ctx != null ? ctx : sAppCtx;
+        final Context appCtx = effCtx != null && effCtx.getApplicationContext() != null
+            ? effCtx.getApplicationContext()
+            : effCtx;
+        if (appCtx == null) {
+            emitStaticSrtStatus("번역 실패: 앱 컨텍스트를 확인할 수 없습니다", false, true);
+            return false;
+        }
+
+        final QueueTrack track = getCurrentTrack();
+        final File sourceSrt = sActiveStaticSrtFile;
+        final List<KoraMediaSubtitleEngine.SrtCue> sourceCues = new ArrayList<>(sActiveStaticSrtCues);
+        if (sourceSrt == null || sourceCues.isEmpty()) {
+            emitStaticSrtStatus("번역 실패: 불러온 SRT 자막이 없습니다", false, true);
+            return false;
+        }
+
+        final File computedKoSrt = (track != null && track.file != null)
+            ? KoraMediaVaultManager.getKoSrtFileForMedia(track.file)
+            : null;
+        final File targetKoSrt = computedKoSrt != null
+            ? computedKoSrt
+            : new File(
+                sourceSrt.getParentFile(),
+                KoraMediaVaultManager.normalizeSubtitleStem(sourceSrt.getName()) + ".ko.srt"
+            );
+
+        final int myGen = sStaticSrtTranslateGen.incrementAndGet();
+        final AtomicBoolean cancelFlag = new AtomicBoolean(false);
+        sStaticSrtCancelFlag = cancelFlag;
+        sStaticSrtTranslating = true;
+        sStaticSrtTranslateDone = 0;
+        sStaticSrtTranslateTotal = sourceCues.size();
+
+        emitStaticSrtStatus("SRT 한국어 번역 준비 중...", true, false);
+
+        Thread worker = new Thread(
+            () -> runStaticSrtTranslationWorker(appCtx, myGen, cancelFlag, sourceCues, targetKoSrt),
+            "rona-srt-translate-" + myGen
+        );
+        worker.setDaemon(true);
+        sStaticSrtTranslateThread = worker;
+        worker.start();
+        return true;
+    }
+
+    private static void runStaticSrtTranslationWorker(
+        Context appCtx,
+        int myGen,
+        AtomicBoolean cancelFlag,
+        List<KoraMediaSubtitleEngine.SrtCue> sourceCues,
+        File targetKoSrt
+    ) {
+        boolean swapHeld = false;
+        boolean autoRestore = false;
+        try {
+            KoraMediaVaultManager.ensureSubtitleBridgeRegistered();
+            JSONObject settings = RonaSubtitleHostBridge.getMediaSettings(appCtx);
+            if (settings == null || settings.length() == 0) {
+                settings = KoraMediaVaultManager.getSettings(appCtx);
+            }
+            String engine = settings.optString("translationEngine", "translategemma");
+            int nCtx = Math.max(512, Math.min(1024, settings.optInt("translationContextSize", 768)));
+            autoRestore = settings.optBoolean("autoRestoreMainLlmOnExit", false);
+
+            if ("translategemma".equals(engine) || "uncensored_gguf".equals(engine)) {
+                File targetGguf = resolveStaticSrtTranslationGguf(appCtx, settings, engine);
+                if (targetGguf == null || !targetGguf.isFile()) {
+                    String modelLabel = "translategemma".equals(engine) ? "TranslateGemma 4B" : "로컬 번역 GGUF";
+                    emitStaticSrtStatus("번역 실패: " + modelLabel + " 모델을 찾을 수 없습니다", false, true);
+                    return;
+                }
+                emitStaticSrtStatus("번역 모델 준비 중 · " + targetGguf.getName(), true, false);
+                String swapErr = RonaSubtitleHostBridge.prepareMediaSubtitleLlmSwap(appCtx, targetGguf, nCtx);
+                if (swapErr != null && !swapErr.trim().isEmpty()) {
+                    emitStaticSrtStatus("번역 실패: " + swapErr.trim(), false, true);
+                    return;
+                }
+                swapHeld = true;
+            } else if ("remote_api".equals(engine)) {
+                String apiUrl = settings.optString("remoteApiBaseUrl", "").trim();
+                if (apiUrl.isEmpty()) {
+                    emitStaticSrtStatus("번역 실패: 원격 API 주소가 설정되지 않았습니다", false, true);
+                    return;
+                }
+            } else if ("aicore".equals(engine)) {
+                if (!RonaSubtitleHostBridge.isAiCoreAvailable()) {
+                    emitStaticSrtStatus("번역 실패: 온디바이스 AICore를 사용할 수 없습니다", false, true);
+                    return;
+                }
+            }
+
+            final int total = sourceCues.size();
+            List<KoraMediaSubtitleEngine.SrtCue> translatedCues = new ArrayList<>(total);
+            List<String> recentContextLines = new ArrayList<>();
+            int consecutiveErrors = 0;
+
+            for (int i = 0; i < total; i++) {
+                if (cancelFlag.get() || myGen != sStaticSrtTranslateGen.get() || Thread.currentThread().isInterrupted()) {
+                    return;
+                }
+                KoraMediaSubtitleEngine.SrtCue cue = sourceCues.get(i);
+                String originalText = cue.text != null ? cue.text.trim() : "";
+                String translatedText = originalText;
+
+                if (!originalText.isEmpty() && !isLineLikelyKorean(originalText)) {
+                    try {
+                        String res = translateStaticSrtCueText(engine, settings, originalText, recentContextLines);
+                        if (res != null && !res.trim().isEmpty()) {
+                            translatedText = res.trim();
+                        }
+                        consecutiveErrors = 0;
+                    } catch (Throwable lineErr) {
+                        if (cancelFlag.get() || myGen != sStaticSrtTranslateGen.get() || Thread.currentThread().isInterrupted()) {
+                            return;
+                        }
+                        consecutiveErrors++;
+                        if (i == 0 || consecutiveErrors >= 3) {
+                            String reason = lineErr.getMessage();
+                            if (reason == null || reason.trim().isEmpty()) {
+                                reason = lineErr.getClass().getSimpleName();
+                            }
+                            emitStaticSrtStatus("번역 실패: " + reason.trim(), false, true);
+                            return;
+                        }
+                    }
+                }
+
+                translatedCues.add(new KoraMediaSubtitleEngine.SrtCue(cue.startMs, cue.endMs, translatedText));
+                if (!translatedText.isEmpty()) {
+                    recentContextLines.add(translatedText);
+                    while (recentContextLines.size() > 2) {
+                        recentContextLines.remove(0);
+                    }
+                }
+
+                sStaticSrtTranslateDone = i + 1;
+                int pct = (int) (((i + 1) * 100L) / Math.max(1, total));
+                emitStaticSrtStatus("SRT 한국어 번역 중 " + (i + 1) + "/" + total + " · " + pct + "%", true, false);
+            }
+
+            if (cancelFlag.get() || myGen != sStaticSrtTranslateGen.get() || Thread.currentThread().isInterrupted()) {
+                return;
+            }
+
+            String serializedSrt = buildStandardSrtContent(translatedCues);
+            KoraMediaVaultManager.writeUtf8FileAtomic(targetKoSrt, serializedSrt);
+            if (!targetKoSrt.isFile() || targetKoSrt.length() <= 0L) {
+                emitStaticSrtStatus("번역 실패: .ko.srt 파일을 저장하지 못했습니다", false, true);
+                return;
+            }
+
+            sActiveStaticSrtFile = targetKoSrt;
+            sActiveStaticSrtCues = translatedCues;
+            sActiveStaticSrtIsKorean = true;
+            sStaticSrtDisplayEnabled = true;
+
+            emitStaticSrtStatus("한국어 자막 저장 완료 · " + targetKoSrt.getName(), false, false);
+            emitStaticSrtCueChanged();
+        } catch (Throwable err) {
+            if (!cancelFlag.get() && myGen == sStaticSrtTranslateGen.get()) {
+                String msg = err.getMessage();
+                emitStaticSrtStatus(
+                    "번역 실패: " + (msg != null && !msg.trim().isEmpty() ? msg.trim() : err.getClass().getSimpleName()),
+                    false,
+                    true
+                );
+            }
+        } finally {
+            if (swapHeld) {
+                try {
+                    RonaSubtitleHostBridge.releaseMediaSubtitleLlmSwap(autoRestore);
+                } catch (Throwable ignored) {}
+            }
+            if (myGen == sStaticSrtTranslateGen.get()) {
+                sStaticSrtTranslating = false;
+                sStaticSrtTranslateThread = null;
+                emitStaticSrtCueChanged();
+            }
+        }
+    }
+
+    private static void emitStaticSrtStatus(final String statusText, final boolean busy, final boolean error) {
+        if (statusText == null || statusText.isEmpty()) return;
+        MAIN_HANDLER.post(() -> {
+            for (SessionObserver o : OBSERVERS) {
+                o.onSubtitleStatus(statusText, busy, error);
+            }
+        });
+    }
+
+    private static void emitStaticSrtCueChanged() {
+        MAIN_HANDLER.post(() -> {
+            for (SessionObserver o : OBSERVERS) {
+                o.onSubtitleCueChanged();
+            }
+        });
+    }
+
+    private static boolean isKoreanSrtFileName(String fileName) {
+        if (fileName == null) return false;
+        String lower = fileName.toLowerCase(Locale.ROOT);
+        return lower.endsWith(".ko.srt")
+            || lower.endsWith(".kor.srt")
+            || lower.endsWith(".kr.srt")
+            || lower.endsWith(".korean.srt");
+    }
+
+    private static boolean isLikelyKoreanSrt(File srtFile, List<KoraMediaSubtitleEngine.SrtCue> cues) {
+        if (srtFile != null && isKoreanSrtFileName(srtFile.getName())) {
+            return true;
+        }
+        if (cues == null || cues.isEmpty()) return true;
+        int hangul = 0;
+        int letters = 0;
+        int sampled = 0;
+        for (int i = 0; i < cues.size() && sampled < 80; i++) {
+            String raw = cues.get(i).text;
+            if (raw == null || raw.trim().isEmpty()) continue;
+            String plain = raw.replaceAll("<[^>]+>", " ").replaceAll("\\{\\\\[^}]+\\}", " ").trim();
+            if (plain.isEmpty()) continue;
+            sampled++;
+            for (int j = 0; j < plain.length(); j++) {
+                char c = plain.charAt(j);
+                if (Character.isLetter(c)) {
+                    letters++;
+                    if ((c >= 0xAC00 && c <= 0xD7A3) || (c >= 0x1100 && c <= 0x11FF) || (c >= 0x3130 && c <= 0x318F)) {
+                        hangul++;
+                    }
+                }
+            }
+        }
+        if (letters == 0) return true;
+        return ((double) hangul / (double) letters) >= 0.25;
+    }
+
+    private static boolean isLineLikelyKorean(String text) {
+        if (text == null || text.isEmpty()) return true;
+        String plain = text.replaceAll("<[^>]+>", " ").replaceAll("\\{\\\\[^}]+\\}", " ").trim();
+        int hangul = 0;
+        int letters = 0;
+        for (int i = 0; i < plain.length(); i++) {
+            char c = plain.charAt(i);
+            if (Character.isLetter(c)) {
+                letters++;
+                if ((c >= 0xAC00 && c <= 0xD7A3) || (c >= 0x1100 && c <= 0x11FF) || (c >= 0x3130 && c <= 0x318F)) {
+                    hangul++;
+                }
+            }
+        }
+        if (letters == 0) return true;
+        return ((double) hangul / (double) letters) >= 0.65;
+    }
+
+    private static File resolveStaticSrtTranslationGguf(Context ctx, JSONObject settings, String engine) {
+        if ("uncensored_gguf".equals(engine)) {
+            String explicit = settings.optString("uncensoredGgufModelPath", "").trim();
+            if (!explicit.isEmpty()) {
+                File f = new File(explicit);
+                if (f.isFile()) return f;
+            }
+        } else {
+            String explicitTg = settings.optString("translateGemmaModelPath", "").trim();
+            if (!explicitTg.isEmpty()) {
+                File f = new File(explicitTg);
+                if (f.isFile()) return f;
+            }
+        }
+
+        List<File> allGgufs = KoraMediaSubtitleEngine.collectVaultLlmGgufFiles(ctx);
+        File best = null;
+        int bestScore = -1;
+        for (File f : allGgufs) {
+            String lower = f.getName().toLowerCase(Locale.ROOT);
+            if ("translategemma".equals(engine)) {
+                if (!lower.contains("translategemma") && !(lower.contains("translate") && lower.contains("gemma"))) {
+                    continue;
+                }
+            }
+            int score = 10;
+            if (lower.contains("translategemma")) score += 50;
+            if (lower.contains("4b")) score += 30;
+            if (lower.contains("q4_k_m")) score += 20;
+            else if (lower.contains("q4_0")) score += 18;
+            if (f.length() <= 3_800_000_000L) score += 10;
+            if (score > bestScore) {
+                bestScore = score;
+                best = f;
+            }
+        }
+        return best;
+    }
+
+    private static String translateStaticSrtCueText(
+        String engine,
+        JSONObject settings,
+        String sourceText,
+        List<String> prev1To2Lines
+    ) throws Exception {
+        StringBuilder userPrompt = new StringBuilder();
+        if (prev1To2Lines != null && !prev1To2Lines.isEmpty()) {
+            userPrompt.append("[직전 자막 문맥]\n");
+            for (String p : prev1To2Lines) {
+                userPrompt.append("- ").append(p).append('\n');
+            }
+            userPrompt.append('\n');
+        }
+        userPrompt.append("[현재 자막]\n");
+        userPrompt.append(sourceText);
+
+        String sysPrompt =
+            "You are a concise subtitle translator. Translate ONLY the current subtitle text into natural Korean. Keep line breaks if helpful, and output ONLY the Korean translation with no explanations, quotes, or timestamps.";
+
+        if ("aicore".equals(engine)) {
+            String aiRes = RonaSubtitleHostBridge.translateViaAiCoreLightweight(sysPrompt + "\n\n" + userPrompt);
+            if (aiRes == null || aiRes.trim().isEmpty()) {
+                throw new IllegalStateException("AICore 번역 응답이 비어 있습니다");
+            }
+            return cleanStaticSrtTranslationOutput(aiRes);
+        }
+
+        if ("remote_api".equals(engine)) {
+            String apiUrl = settings.optString("remoteApiBaseUrl", "").trim();
+            String apiKey = settings.optString("remoteApiKey", "").trim();
+            String apiModel = settings.optString("remoteApiModel", "").trim();
+            if (apiUrl.isEmpty()) {
+                throw new IllegalStateException("원격 API 주소가 설정되지 않았습니다");
+            }
+            String remoteRes = callOpenAiCompatibleSubtitleChat(
+                normalizeSubtitleChatEndpoint(apiUrl),
+                apiKey,
+                apiModel.isEmpty() ? "gpt-4o-mini" : apiModel,
+                sysPrompt,
+                userPrompt.toString()
+            );
+            return cleanStaticSrtTranslationOutput(remoteRes);
+        }
+
+        String endpoint = RonaSubtitleHostBridge.getLocalLlamaCompletionsUrl();
+        String token = RonaSubtitleHostBridge.getLocalLlamaBearerToken();
+        if (endpoint == null || endpoint.trim().isEmpty()) {
+            throw new IllegalStateException("로컬 번역 서버에 연결할 수 없습니다");
+        }
+        String localRes = callOpenAiCompatibleSubtitleChat(
+            endpoint,
+            token,
+            "subtitle-local",
+            sysPrompt,
+            userPrompt.toString()
+        );
+        return cleanStaticSrtTranslationOutput(localRes);
+    }
+
+    private static String normalizeSubtitleChatEndpoint(String baseUrl) {
+        String clean = baseUrl.trim().replaceAll("/+$", "");
+        if (clean.endsWith("/chat/completions")) return clean;
+        if (clean.endsWith("/v1")) return clean + "/chat/completions";
+        return clean + "/v1/chat/completions";
+    }
+
+    private static String callOpenAiCompatibleSubtitleChat(
+        String completionsUrl,
+        String bearerKey,
+        String model,
+        String sysPrompt,
+        String userContent
+    ) throws Exception {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(completionsUrl).openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(10_000);
+            conn.setReadTimeout(30_000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+            if (bearerKey != null && !bearerKey.isEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer " + bearerKey);
+            }
+
+            JSONArray msgs = new JSONArray();
+            msgs.put(new JSONObject().put("role", "system").put("content", sysPrompt));
+            msgs.put(new JSONObject().put("role", "user").put("content", userContent));
+
+            JSONObject body = new JSONObject();
+            body.put("model", model);
+            body.put("messages", msgs);
+            body.put("temperature", 0.2);
+            body.put("max_tokens", 200);
+            body.put("stream", false);
+
+            byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(payload);
+                os.flush();
+            }
+
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                throw new IOException("번역 서버 오류 HTTP " + code);
+            }
+            StringBuilder respSb = new StringBuilder();
+            InputStream is = conn.getInputStream();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    respSb.append(line);
+                }
+            }
+            JSONObject json = new JSONObject(respSb.toString());
+            JSONArray choices = json.optJSONArray("choices");
+            if (choices != null && choices.length() > 0) {
+                JSONObject first = choices.optJSONObject(0);
+                JSONObject msg = first != null ? first.optJSONObject("message") : null;
+                if (msg != null) {
+                    return msg.optString("content", "").trim();
+                }
+            }
+            return "";
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static String cleanStaticSrtTranslationOutput(String raw) {
+        if (raw == null) return "";
+        String out = raw.replaceAll("(?s)<think>.*?</think>", "").trim();
+        if ((out.startsWith("\"") && out.endsWith("\"")) || (out.startsWith("'") && out.endsWith("'"))) {
+            out = out.substring(1, out.length() - 1).trim();
+        }
+        return out;
+    }
+
+    private static String formatStaticSrtTimestamp(long totalMs) {
+        long safe = Math.max(0L, totalMs);
+        long ms = safe % 1000L;
+        long totalSec = safe / 1000L;
+        long sec = totalSec % 60L;
+        long totalMin = totalSec / 60L;
+        long min = totalMin % 60L;
+        long hr = totalMin / 60L;
+        return String.format(Locale.US, "%02d:%02d:%02d,%03d", hr, min, sec, ms);
+    }
+
+    private static String buildStandardSrtContent(List<KoraMediaSubtitleEngine.SrtCue> cues) {
+        StringBuilder sb = new StringBuilder(Math.max(1, cues.size()) * 72);
+        for (int i = 0; i < cues.size(); i++) {
+            KoraMediaSubtitleEngine.SrtCue c = cues.get(i);
+            sb.append(i + 1).append('\n');
+            sb.append(formatStaticSrtTimestamp(c.startMs))
+                .append(" --> ")
+                .append(formatStaticSrtTimestamp(c.endMs))
+                .append('\n');
+            sb.append(c.text != null ? c.text.trim() : "").append("\n\n");
+        }
+        return sb.toString();
+    }
+
     public static boolean isEffectiveSubtitleEnabled() {
         if (hasActiveStaticSrt()) {
             return sStaticSrtDisplayEnabled;
@@ -293,6 +816,21 @@ public class KoraMediaPlaybackService extends Service {
         if (koSrt != null && koSrt.isFile() && koSrt.length() > 0L) {
             return koSrt;
         }
+        File firstExternalSrt = null;
+        if (track.externalSubtitles != null && !track.externalSubtitles.isEmpty()) {
+            for (int i = 0; i < track.externalSubtitles.size(); i++) {
+                File sub = track.externalSubtitles.get(i);
+                if (sub == null || !sub.isFile() || sub.length() <= 0L) continue;
+                String lower = sub.getName().toLowerCase(Locale.ROOT);
+                if (!lower.endsWith(".srt")) continue;
+                if (isKoreanSrtFileName(lower)) {
+                    return sub;
+                }
+                if (firstExternalSrt == null) {
+                    firstExternalSrt = sub;
+                }
+            }
+        }
         File parent = track.file.getParentFile();
         if (parent != null) {
             String base = KoraMediaVaultManager.stripExtension(track.file.getName());
@@ -301,23 +839,7 @@ public class KoraMediaPlaybackService extends Service {
                 return sameBaseSrt;
             }
         }
-        if (track.externalSubtitles != null && !track.externalSubtitles.isEmpty()) {
-            File firstSrt = null;
-            for (int i = 0; i < track.externalSubtitles.size(); i++) {
-                File sub = track.externalSubtitles.get(i);
-                if (sub == null || !sub.isFile() || sub.length() <= 0L) continue;
-                String lower = sub.getName().toLowerCase(java.util.Locale.ROOT);
-                if (!lower.endsWith(".srt")) continue;
-                if (lower.endsWith(".ko.srt") || lower.endsWith(".kor.srt") || lower.endsWith(".kr.srt")) {
-                    return sub;
-                }
-                if (firstSrt == null) {
-                    firstSrt = sub;
-                }
-            }
-            if (firstSrt != null) return firstSrt;
-        }
-        return null;
+        return firstExternalSrt;
     }
 
     private static boolean isSameCanonicalFile(File a, File b) {
@@ -437,6 +959,7 @@ public class KoraMediaPlaybackService extends Service {
         sPendingSeekAfterStartMs = resumeMs > 1000L ? resumeMs : -1L;
 
         try {
+            cancelStaticSrtTranslationQuietly();
             File existingSrt = findExistingSrtForTrack(target);
             List<KoraMediaSubtitleEngine.SrtCue> parsedStaticCues = new ArrayList<>();
             if (existingSrt != null) {
@@ -448,13 +971,16 @@ public class KoraMediaPlaybackService extends Service {
                 }
             }
             final boolean useStaticSrt = existingSrt != null && !parsedStaticCues.isEmpty();
+            final boolean staticSrtIsKorean = useStaticSrt && isLikelyKoreanSrt(existingSrt, parsedStaticCues);
             if (useStaticSrt) {
                 sActiveStaticSrtFile = existingSrt;
                 sActiveStaticSrtCues = parsedStaticCues;
+                sActiveStaticSrtIsKorean = staticSrtIsKorean;
                 sStaticSrtDisplayEnabled = true;
             } else {
                 sActiveStaticSrtFile = null;
                 sActiveStaticSrtCues = new ArrayList<>();
+                sActiveStaticSrtIsKorean = false;
             }
 
             // Use filesystem path constructor (libvlc_media_new_path) so '#' / '?' / '%' / brackets
@@ -485,7 +1011,9 @@ public class KoraMediaPlaybackService extends Service {
                 if (useStaticSrt) {
                     // Existing .srt found: display immediately without audio extraction, ASR, or auto-translation.
                     sSubtitleEngine.setEnabled(false);
-                    final String statusMsg = "기존 SRT 자막 사용: " + existingSrt.getName();
+                    final String statusMsg = staticSrtIsKorean
+                        ? ("기존 SRT 자막 사용 · " + existingSrt.getName())
+                        : ("외국어 SRT 자막 사용 · 한국어 번역 가능");
                     MAIN_HANDLER.post(() -> {
                         for (SessionObserver o : OBSERVERS) {
                             o.onSubtitleStatus(statusMsg, false, false);
@@ -721,6 +1249,10 @@ public class KoraMediaPlaybackService extends Service {
                 o.put("durationMs", Math.max(0L, sMediaPlayer.getLength()));
                 o.put("rate", (double) sMediaPlayer.getRate());
                 o.put("koSubtitleActive", isEffectiveSubtitleEnabled());
+                o.put("staticSrtActive", hasActiveStaticSrt());
+                o.put("staticSrtIsKorean", sActiveStaticSrtIsKorean);
+                o.put("staticSrtTranslating", sStaticSrtTranslating);
+                o.put("staticSrtTranslatePercent", getStaticSrtTranslatePercent());
             }
         } catch (Exception ignored) {}
         return o;
@@ -729,12 +1261,14 @@ public class KoraMediaPlaybackService extends Service {
     public static void stopSessionCompletely(Context ctx) {
         Context effCtx = ctx != null ? ctx : sAppCtx;
         synchronized (SESSION_LOCK) {
+            cancelStaticSrtTranslationQuietly();
             saveCurrentProgressBestEffort();
             sQueue.clear();
             sCurrentIndex = 0;
             sBackgroundPlayEnabled = false;
             sActiveStaticSrtFile = null;
             sActiveStaticSrtCues = new ArrayList<>();
+            sActiveStaticSrtIsKorean = false;
             sStaticSrtDisplayEnabled = true;
             sDesiredKoSubtitle = false;
             if (sSubtitleEngine != null) {
