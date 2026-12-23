@@ -315,17 +315,25 @@ public final class KoraMediaVaultManager {
     ));
 
     /**
-     * Strips subtitle extension and trailing language/track tags (e.g. "ep01.ko.srt" -> "ep01")
-     * so external subtitles match their corresponding video by filename stem.
+     * Strips subtitle extension, trailing language/track tags, and optional embedded media
+     * extensions (e.g. "ep01.ko.srt", "01.wav.vtt", "01.wav.ja.vtt", "01.ja.wav.vtt" -> "01")
+     * so external subtitles match their corresponding media track across formats.
      */
     public static String normalizeSubtitleStem(String fileName) {
         String stem = stripExtension(fileName).trim();
-        for (int pass = 0; pass < 2; pass++) {
+        boolean strippedMediaExt = false;
+        int strippedLangCount = 0;
+        for (int pass = 0; pass < 4; pass++) {
             int dot = stem.lastIndexOf('.');
             if (dot <= 0 || dot >= stem.length() - 1) break;
             String suffix = stem.substring(dot + 1).trim().toLowerCase(Locale.ROOT);
-            if (SUBTITLE_LANG_SUFFIXES.contains(suffix)) {
+            if (strippedLangCount < 2 && SUBTITLE_LANG_SUFFIXES.contains(suffix)) {
                 stem = stem.substring(0, dot).trim();
+                strippedLangCount++;
+            } else if (!strippedMediaExt
+                && (VIDEO_EXTENSIONS.contains(suffix) || AUDIO_EXTENSIONS.contains(suffix))) {
+                stem = stem.substring(0, dot).trim();
+                strippedMediaExt = true;
             } else {
                 break;
             }
@@ -393,15 +401,25 @@ public final class KoraMediaVaultManager {
     private static boolean isKoreanSubtitleFileName(String fileName) {
         if (fileName == null || !isSubtitleFile(fileName)) return false;
         String stem = stripExtension(fileName).trim().toLowerCase(Locale.ROOT);
-        int dot = stem.lastIndexOf('.');
-        if (dot <= 0 || dot >= stem.length() - 1) return false;
-        String suffix = stem.substring(dot + 1).trim();
-        return "ko".equals(suffix)
-            || "kr".equals(suffix)
-            || "kor".equals(suffix)
-            || "korean".equals(suffix)
-            || "ko-kr".equals(suffix)
-            || "ko_kr".equals(suffix);
+        for (int pass = 0; pass < 2; pass++) {
+            int dot = stem.lastIndexOf('.');
+            if (dot <= 0 || dot >= stem.length() - 1) return false;
+            String suffix = stem.substring(dot + 1).trim();
+            if ("ko".equals(suffix)
+                || "kr".equals(suffix)
+                || "kor".equals(suffix)
+                || "korean".equals(suffix)
+                || "ko-kr".equals(suffix)
+                || "ko_kr".equals(suffix)) {
+                return true;
+            }
+            if (VIDEO_EXTENSIONS.contains(suffix) || AUDIO_EXTENSIONS.contains(suffix)) {
+                stem = stem.substring(0, dot).trim();
+            } else {
+                return false;
+            }
+        }
+        return false;
     }
 
     public static File getKoSrtFileForMedia(File mediaFile) {

@@ -26,10 +26,10 @@ jobs:
           SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager | sort -V | tail -n 1)
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null 2>&1 || true
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37.0" "build-tools;37.0.0"
-      - name: Build & Publish AAR + POM locally
+      - name: Run Unit Tests & Publish AAR + POM locally
         run: |
           chmod +x gradlew
-          ./gradlew :lib:publishReleasePublicationToLocalRepoRepository -PreleaseVersion="${{ inputs.version }}" --no-daemon
+          ./gradlew :lib:testDebugUnitTest :lib:publishReleasePublicationToLocalRepoRepository -PreleaseVersion="${{ inputs.version }}" --no-daemon
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

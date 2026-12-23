@@ -372,4 +372,80 @@ public class KoraMediaVaultManagerTest {
         assertEquals("UTF-16LE", u16Res.charset);
         assertEquals(krText, u16Res.text);
     }
+
+    @Test
+    public void normalizesDoubleExtensionSubtitlesAndMatchesAcrossAudioVideoFormats() throws Exception {
+        // Double-extension stem normalization with and without language tags in either order
+        assertEquals("01", KoraMediaVaultManager.normalizeSubtitleStem("01.wav.vtt"));
+        assertEquals("01", KoraMediaVaultManager.normalizeSubtitleStem("01.mp3.vtt"));
+        assertEquals("01", KoraMediaVaultManager.normalizeSubtitleStem("01.flac.srt"));
+        assertEquals("01", KoraMediaVaultManager.normalizeSubtitleStem("01.mp3.ja.vtt"));
+        assertEquals("01", KoraMediaVaultManager.normalizeSubtitleStem("01.wav.ja.vtt"));
+        assertEquals("01", KoraMediaVaultManager.normalizeSubtitleStem("01.ja.wav.vtt"));
+        assertEquals("01", KoraMediaVaultManager.normalizeSubtitleStem("01.ko.wav.vtt"));
+        assertEquals("01", KoraMediaVaultManager.normalizeSubtitleStem("01.mp4.en.forced.vtt"));
+        assertEquals("movie.2025", KoraMediaVaultManager.normalizeSubtitleStem("movie.2025.mkv.ko.srt"));
+        assertTrue(KoraMediaVaultManager.isKoreanSubtitleFileNamePublic("01.wav.ko.vtt"));
+        assertTrue(KoraMediaVaultManager.isKoreanSubtitleFileNamePublic("01.ko.wav.vtt"));
+        assertFalse(KoraMediaVaultManager.isKoreanSubtitleFileNamePublic("01.wav.ja.vtt"));
+
+        // Case 1: 01.wav.vtt <-> 01.wav
+        File wavRoot = tmp.newFolder("double_ext_wav");
+        File wavTrack = writeFile(wavRoot, "Voice/01.wav", "wav-audio");
+        File wavVtt = writeFile(wavRoot, "Voice/01.wav.vtt", "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nHello\n");
+        KoraMediaVaultManager.SubtitleMatchPlan wavPlan = KoraMediaVaultManager.matchSubtitles(
+            wavRoot,
+            KoraMediaVaultManager.collectMediaFilesSorted(wavRoot),
+            KoraMediaVaultManager.collectSubtitleFilesSorted(wavRoot)
+        );
+        List<File> wavMatched = wavPlan.matchedByMediaCanonicalPath.get(wavTrack.getCanonicalPath());
+        assertNotNull(wavMatched);
+        assertEquals(1, wavMatched.size());
+        assertEquals(wavVtt.getCanonicalPath(), wavMatched.get(0).getCanonicalPath());
+        assertTrue(wavPlan.standaloneSubtitles.isEmpty());
+
+        // Case 2: 01.wav.vtt <-> converted 01.mp3 (and 02.wav.vtt <-> 02.flac, 03.wav.vtt <-> 03.m4a)
+        File crossRoot = tmp.newFolder("double_ext_cross_format");
+        File mp3Track = writeFile(crossRoot, "MP3/01.mp3", "mp3-audio");
+        File mp3CrossVtt = writeFile(crossRoot, "MP3/01.wav.vtt", "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nCross\n");
+        File flacTrack = writeFile(crossRoot, "FLAC/02.flac", "flac-audio");
+        File flacCrossSrt = writeFile(crossRoot, "FLAC/02.wav.srt", "1\n00:00:00,000 --> 00:00:02,000\nCross\n");
+        File m4aTrack = writeFile(crossRoot, "M4A/03.m4a", "m4a-audio");
+        File m4aCrossVtt = writeFile(crossRoot, "Subtitles/03.ja.wav.vtt", "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nCross\n");
+        KoraMediaVaultManager.SubtitleMatchPlan crossPlan = KoraMediaVaultManager.matchSubtitles(
+            crossRoot,
+            KoraMediaVaultManager.collectMediaFilesSorted(crossRoot),
+            KoraMediaVaultManager.collectSubtitleFilesSorted(crossRoot)
+        );
+        List<File> mp3Matched = crossPlan.matchedByMediaCanonicalPath.get(mp3Track.getCanonicalPath());
+        assertNotNull(mp3Matched);
+        assertEquals(1, mp3Matched.size());
+        assertEquals(mp3CrossVtt.getCanonicalPath(), mp3Matched.get(0).getCanonicalPath());
+
+        List<File> flacMatched = crossPlan.matchedByMediaCanonicalPath.get(flacTrack.getCanonicalPath());
+        assertNotNull(flacMatched);
+        assertEquals(1, flacMatched.size());
+        assertEquals(flacCrossSrt.getCanonicalPath(), flacMatched.get(0).getCanonicalPath());
+
+        List<File> m4aMatched = crossPlan.matchedByMediaCanonicalPath.get(m4aTrack.getCanonicalPath());
+        assertNotNull(m4aMatched);
+        assertEquals(1, m4aMatched.size());
+        assertEquals(m4aCrossVtt.getCanonicalPath(), m4aMatched.get(0).getCanonicalPath());
+        assertTrue(crossPlan.standaloneSubtitles.isEmpty());
+
+        // Case 3: 01.mp3.ja.vtt <-> 01.mp3
+        File langRoot = tmp.newFolder("double_ext_lang");
+        File track01 = writeFile(langRoot, "01.mp3", "mp3-audio");
+        File subJa = writeFile(langRoot, "01.mp3.ja.vtt", "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nこんにちは\n");
+        KoraMediaVaultManager.SubtitleMatchPlan langPlan = KoraMediaVaultManager.matchSubtitles(
+            langRoot,
+            KoraMediaVaultManager.collectMediaFilesSorted(langRoot),
+            KoraMediaVaultManager.collectSubtitleFilesSorted(langRoot)
+        );
+        List<File> langMatched = langPlan.matchedByMediaCanonicalPath.get(track01.getCanonicalPath());
+        assertNotNull(langMatched);
+        assertEquals(1, langMatched.size());
+        assertEquals(subJa.getCanonicalPath(), langMatched.get(0).getCanonicalPath());
+        assertTrue(langPlan.standaloneSubtitles.isEmpty());
+    }
 }
