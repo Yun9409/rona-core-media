@@ -6,12 +6,17 @@ import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.pdf.PdfRenderer;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Build;
+import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.util.Base64;
+import android.webkit.MimeTypeMap;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import androidx.core.content.FileProvider;
@@ -30,7 +35,6 @@ import java.io.RandomAccessFile;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
@@ -38,6 +42,7 @@ import java.nio.charset.Charset;
 import java.nio.charset.CharsetDecoder;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -75,15 +80,41 @@ public final class KoraMediaVaultManager {
     private static final Object STATE_LOCK = new Object();
 
     private static final Set<String> VIDEO_EXTENSIONS = new HashSet<>(Arrays.asList(
-        "mp4", "mkv", "webm", "avi", "wmv", "mov", "m4v", "flv", "ts", "m2ts", "mpg", "mpeg", "3gp", "ogv"
+        "mp4", "mkv", "webm", "avi", "wmv", "mov", "m4v", "flv", "ts", "m2ts", "mpg", "mpeg", "3gp", "ogv",
+        "mts", "m2v", "tp", "trp", "rmvb", "rm", "asf", "divx", "f4v", "vob", "ifo", "3g2", "3gpp",
+        "mxf", "dv", "dat", "nsv", "amv", "mp2v", "mpv2", "ogm"
     ));
 
     private static final Set<String> AUDIO_EXTENSIONS = new HashSet<>(Arrays.asList(
-        "mp3", "flac", "wav", "ogg", "m4a", "aac", "opus", "wma", "aiff", "alac"
+        "mp3", "flac", "wav", "ogg", "m4a", "aac", "opus", "wma", "aiff", "alac",
+        "aif", "aifc", "m4b", "m4p", "m4r", "mka", "ape", "tta", "wv", "tak", "dsf", "dff",
+        "amr", "awb", "ac3", "eac3", "dts", "mp2", "mpa", "mp1", "spx", "caf",
+        "mid", "midi", "rmi", "mpc", "au", "snd", "ra", "voc"
     ));
 
     private static final Set<String> SUBTITLE_EXTENSIONS = new HashSet<>(Arrays.asList(
-        "srt", "ass", "ssa", "vtt", "smi", "sub"
+        "srt", "ass", "ssa", "vtt", "smi", "sub", "lrc", "sbv", "ttml", "dfxp"
+    ));
+
+    private static final Set<String> IMAGE_EXTENSIONS = new HashSet<>(Arrays.asList(
+        "jpg", "jpeg", "png", "webp", "gif", "avif", "bmp", "heic", "heif", "jfif", "tif", "tiff", "svg"
+    ));
+
+    private static final Set<String> TEXT_EXTENSIONS = new HashSet<>(Arrays.asList(
+        "txt", "md", "nfo", "cue", "log", "html", "htm"
+    ));
+
+    private static final Set<String> PDF_EXTENSIONS = new HashSet<>(Collections.singletonList(
+        "pdf"
+    ));
+
+    private static final Set<String> ARCHIVE_EXTENSIONS = new HashSet<>(Collections.singletonList(
+        "zip"
+    ));
+
+    private static final Set<String> MMR_SKIP_EXTENSIONS = new HashSet<>(Arrays.asList(
+        "tta", "ape", "wv", "tak", "dsf", "dff", "ra", "voc", "rm", "rmvb",
+        "nsv", "amv", "ifo", "mpc", "spx", "mid", "midi", "rmi"
     ));
 
     public static final class SourceZipRef {
@@ -233,6 +264,34 @@ public final class KoraMediaVaultManager {
         return !ext.isEmpty() && SUBTITLE_EXTENSIONS.contains(ext);
     }
 
+    public static boolean isImageExtension(String fileName) {
+        String ext = getExtensionLower(fileName);
+        return !ext.isEmpty() && IMAGE_EXTENSIONS.contains(ext);
+    }
+
+    public static boolean isTextDocumentExtension(String fileName) {
+        String ext = getExtensionLower(fileName);
+        return !ext.isEmpty() && TEXT_EXTENSIONS.contains(ext);
+    }
+
+    public static boolean isPdfExtension(String fileName) {
+        String ext = getExtensionLower(fileName);
+        return !ext.isEmpty() && PDF_EXTENSIONS.contains(ext);
+    }
+
+    public static boolean isArchiveExtension(String fileName) {
+        String ext = getExtensionLower(fileName);
+        return !ext.isEmpty() && ARCHIVE_EXTENSIONS.contains(ext);
+    }
+
+    public static String classifyAttachmentKind(String fileName) {
+        if (isImageExtension(fileName)) return "image";
+        if (isTextDocumentExtension(fileName)) return "text";
+        if (isPdfExtension(fileName)) return "pdf";
+        if (isArchiveExtension(fileName)) return "archive";
+        return "other";
+    }
+
     private static String getExtensionLower(String name) {
         if (name == null) return "";
         int dot = name.lastIndexOf('.');
@@ -280,7 +339,14 @@ public final class KoraMediaVaultManager {
 
     public static boolean isTranslatableSubtitleFile(String fileName) {
         String ext = getExtensionLower(fileName);
-        return "srt".equals(ext) || "vtt".equals(ext) || "ass".equals(ext) || "ssa".equals(ext);
+        return "srt".equals(ext)
+            || "vtt".equals(ext)
+            || "ass".equals(ext)
+            || "ssa".equals(ext)
+            || "lrc".equals(ext)
+            || "sbv".equals(ext)
+            || "ttml".equals(ext)
+            || "dfxp".equals(ext);
     }
 
     /**
@@ -325,15 +391,17 @@ public final class KoraMediaVaultManager {
     }
 
     private static boolean isKoreanSubtitleFileName(String fileName) {
-        if (fileName == null) return false;
-        String lower = fileName.toLowerCase(Locale.ROOT);
-        return lower.endsWith(".ko.srt")
-            || lower.endsWith(".kr.srt")
-            || lower.endsWith(".kor.srt")
-            || lower.endsWith(".korean.srt")
-            || lower.endsWith(".ko.ass")
-            || lower.endsWith(".ko.vtt")
-            || lower.endsWith(".ko.smi");
+        if (fileName == null || !isSubtitleFile(fileName)) return false;
+        String stem = stripExtension(fileName).trim().toLowerCase(Locale.ROOT);
+        int dot = stem.lastIndexOf('.');
+        if (dot <= 0 || dot >= stem.length() - 1) return false;
+        String suffix = stem.substring(dot + 1).trim();
+        return "ko".equals(suffix)
+            || "kr".equals(suffix)
+            || "kor".equals(suffix)
+            || "korean".equals(suffix)
+            || "ko-kr".equals(suffix)
+            || "ko_kr".equals(suffix);
     }
 
     public static File getKoSrtFileForMedia(File mediaFile) {
@@ -346,52 +414,196 @@ public final class KoraMediaVaultManager {
     public static String guessMediaMimeType(String fileName) {
         String ext = getExtensionLower(fileName);
         switch (ext) {
+            // Video
             case "mp4":
             case "m4v":
+            case "f4v":
                 return "video/mp4";
             case "mkv":
                 return "video/x-matroska";
             case "webm":
                 return "video/webm";
             case "avi":
+            case "divx":
                 return "video/x-msvideo";
             case "wmv":
                 return "video/x-ms-wmv";
+            case "asf":
+                return "video/x-ms-asf";
             case "mov":
                 return "video/quicktime";
             case "flv":
                 return "video/x-flv";
             case "ts":
             case "m2ts":
+            case "mts":
+            case "tp":
+            case "trp":
                 return "video/mp2t";
             case "mpg":
             case "mpeg":
+            case "m2v":
+            case "mp2v":
+            case "mpv2":
+            case "vob":
+            case "dat":
                 return "video/mpeg";
             case "3gp":
+            case "3gpp":
                 return "video/3gpp";
+            case "3g2":
+                return "video/3gpp2";
             case "ogv":
+            case "ogm":
                 return "video/ogg";
+            case "rm":
+            case "rmvb":
+                return "application/vnd.rn-realmedia-vbr";
+            case "mxf":
+                return "application/mxf";
+            case "dv":
+                return "video/x-dv";
+            case "nsv":
+                return "video/x-nsv";
+            case "amv":
+            case "ifo":
+                return "video/*";
+            // Audio
             case "mp3":
+            case "mp2":
+            case "mp1":
+            case "mpa":
                 return "audio/mpeg";
             case "flac":
                 return "audio/flac";
             case "wav":
                 return "audio/wav";
             case "ogg":
+            case "spx":
                 return "audio/ogg";
             case "opus":
                 return "audio/opus";
             case "m4a":
-            case "aac":
+            case "m4b":
+            case "m4p":
+            case "m4r":
+            case "alac":
                 return "audio/mp4";
+            case "aac":
+                return "audio/aac";
             case "wma":
                 return "audio/x-ms-wma";
+            case "aiff":
+            case "aif":
+            case "aifc":
+                return "audio/aiff";
+            case "mka":
+                return "audio/x-matroska";
+            case "ape":
+                return "audio/x-ape";
+            case "tta":
+                return "audio/x-tta";
+            case "wv":
+                return "audio/x-wavpack";
+            case "tak":
+                return "audio/x-tak";
+            case "dsf":
+            case "dff":
+                return "audio/x-dsf";
+            case "amr":
+                return "audio/amr";
+            case "awb":
+                return "audio/amr-wb";
+            case "ac3":
+                return "audio/ac3";
+            case "eac3":
+                return "audio/eac3";
+            case "dts":
+                return "audio/vnd.dts";
+            case "caf":
+                return "audio/x-caf";
+            case "mid":
+            case "midi":
+            case "rmi":
+                return "audio/midi";
+            case "mpc":
+                return "audio/x-musepack";
+            case "au":
+            case "snd":
+                return "audio/basic";
+            case "ra":
+                return "audio/x-pn-realaudio";
+            case "voc":
+                return "audio/x-voc";
+            // Subtitles & lyrics
             case "srt":
                 return "application/x-subrip";
             case "vtt":
                 return "text/vtt";
+            case "ass":
+            case "ssa":
+                return "text/x-ssa";
+            case "smi":
+                return "application/smil+xml";
+            case "ttml":
+            case "dfxp":
+                return "application/ttml+xml";
+            case "lrc":
+            case "sbv":
+            case "sub":
+                return "text/plain; charset=utf-8";
+            // Images
+            case "jpg":
+            case "jpeg":
+            case "jfif":
+                return "image/jpeg";
+            case "png":
+                return "image/png";
+            case "webp":
+                return "image/webp";
+            case "gif":
+                return "image/gif";
+            case "avif":
+                return "image/avif";
+            case "bmp":
+                return "image/bmp";
+            case "heic":
+                return "image/heic";
+            case "heif":
+                return "image/heif";
+            case "tif":
+            case "tiff":
+                return "image/tiff";
+            case "svg":
+                return "image/svg+xml";
+            // Documents & archives
+            case "pdf":
+                return "application/pdf";
+            case "zip":
+                return "application/zip";
+            case "html":
+            case "htm":
+                return "text/html; charset=utf-8";
+            case "md":
+                return "text/markdown; charset=utf-8";
+            case "txt":
+            case "nfo":
+            case "cue":
+            case "log":
+                return "text/plain; charset=utf-8";
             default:
-                return isAudioExtension(fileName) ? "audio/*" : "video/*";
+                if (isAudioExtension(fileName)) return "audio/*";
+                if (isVideoExtension(fileName)) return "video/*";
+                if (isImageExtension(fileName)) return "image/*";
+                if (!ext.isEmpty()) {
+                    try {
+                        String sysMime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+                        if (sysMime != null && !sysMime.trim().isEmpty()) {
+                            return sysMime;
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                return "application/octet-stream";
         }
     }
 
@@ -664,16 +876,120 @@ public final class KoraMediaVaultManager {
         return null;
     }
 
+    static File resolveChildEntryWithUnicodeFallback(File parentDir, String childName, boolean expectDirectory) {
+        if (parentDir == null || !parentDir.isDirectory() || childName == null || childName.isEmpty()) {
+            return null;
+        }
+        File direct = new File(parentDir, childName);
+        if (expectDirectory ? direct.isDirectory() : direct.isFile()) {
+            return direct;
+        }
+        String nfc = Normalizer.normalize(childName, Normalizer.Form.NFC);
+        if (!nfc.equals(childName)) {
+            File nfcFile = new File(parentDir, nfc);
+            if (expectDirectory ? nfcFile.isDirectory() : nfcFile.isFile()) {
+                return nfcFile;
+            }
+        }
+        String nfd = Normalizer.normalize(childName, Normalizer.Form.NFD);
+        if (!nfd.equals(childName)) {
+            File nfdFile = new File(parentDir, nfd);
+            if (expectDirectory ? nfdFile.isDirectory() : nfdFile.isFile()) {
+                return nfdFile;
+            }
+        }
+        File[] children = parentDir.listFiles();
+        if (children == null) return null;
+        for (File c : children) {
+            if (expectDirectory ? !c.isDirectory() : !c.isFile()) continue;
+            String cNfc = Normalizer.normalize(c.getName(), Normalizer.Form.NFC);
+            if (cNfc.equals(nfc)) {
+                return c;
+            }
+        }
+        return null;
+    }
+
+    public static File resolveExistingFileWithUnicodeFallback(File target) {
+        if (target == null) return null;
+        if (target.isFile()) return target;
+        File parent = target.getParentFile();
+        if (parent == null) return null;
+        if (!parent.isDirectory()) {
+            parent = resolveExistingDirWithUnicodeFallback(parent);
+        }
+        if (parent == null || !parent.isDirectory()) return null;
+        return resolveChildEntryWithUnicodeFallback(parent, target.getName(), false);
+    }
+
+    private static File resolveExistingDirWithUnicodeFallback(File dir) {
+        if (dir == null) return null;
+        if (dir.isDirectory()) return dir;
+        File parent = dir.getParentFile();
+        if (parent == null) return null;
+        if (!parent.isDirectory()) {
+            parent = resolveExistingDirWithUnicodeFallback(parent);
+        }
+        if (parent == null || !parent.isDirectory()) return null;
+        return resolveChildEntryWithUnicodeFallback(parent, dir.getName(), true);
+    }
+
     private static File resolveChildDirStrictlyInsideRoot(File root, String childName) {
         if (root == null || !root.isDirectory() || childName == null || childName.isEmpty()) return null;
         try {
             String rootPrefix = root.getCanonicalPath() + File.separator;
-            File cand = new File(root, childName);
-            if (cand.isDirectory() && cand.getCanonicalPath().startsWith(rootPrefix)) {
+            File cand = resolveChildEntryWithUnicodeFallback(root, childName, true);
+            if (cand != null && cand.isDirectory() && cand.getCanonicalPath().startsWith(rootPrefix)) {
                 return cand;
             }
         } catch (Throwable ignored) {}
         return null;
+    }
+
+    public static File resolveVaultFile(Context ctx, String itemId, String relPath) {
+        if (relPath == null || relPath.trim().isEmpty()) return null;
+        File itemDir = resolveVaultItemDir(ctx, itemId);
+        if (itemDir == null) return null;
+        return resolveRelativeFileStrictlyInsideDir(itemDir, relPath);
+    }
+
+    static File resolveRelativeFileStrictlyInsideDir(File baseDir, String relPath) {
+        if (baseDir == null || !baseDir.isDirectory() || relPath == null || relPath.trim().isEmpty()) {
+            return null;
+        }
+        try {
+            File canonicalBase = baseDir.getCanonicalFile();
+            String basePrefix = canonicalBase.getPath() + File.separator;
+            String cleanRel = relPath.replace('\\', '/');
+            while (cleanRel.startsWith("/")) cleanRel = cleanRel.substring(1);
+            if (cleanRel.isEmpty() || cleanRel.indexOf('\0') >= 0) return null;
+
+            File direct = new File(canonicalBase, cleanRel).getCanonicalFile();
+            if (direct.getPath().startsWith(basePrefix) && direct.isFile()) {
+                return direct;
+            }
+
+            // Walk segment-by-segment with NFC/NFD normalization fallback
+            String[] segments = cleanRel.split("/");
+            File current = canonicalBase;
+            for (int i = 0; i < segments.length; i++) {
+                String seg = segments[i];
+                if (seg.isEmpty() || ".".equals(seg) || "..".equals(seg)) {
+                    return null;
+                }
+                boolean isLast = (i == segments.length - 1);
+                File next = resolveChildEntryWithUnicodeFallback(current, seg, !isLast);
+                if (next == null) return null;
+                File nextCanon = next.getCanonicalFile();
+                if (!nextCanon.getPath().startsWith(basePrefix)) {
+                    return null;
+                }
+                current = nextCanon;
+            }
+            return current.isFile() ? current : null;
+        } catch (Exception ignored) {
+            return null;
+        }
     }
 
     public static File resolveTrackFile(Context ctx, String itemId, int trackIndex, String relPath) {
@@ -681,13 +997,10 @@ public final class KoraMediaVaultManager {
         if (itemDir == null) return null;
         try {
             File canonicalBase = itemDir.getCanonicalFile();
-            String basePrefix = canonicalBase.getPath() + File.separator;
             if (relPath != null && !relPath.trim().isEmpty()) {
-                String cleanRel = relPath.replace('\\', '/');
-                while (cleanRel.startsWith("/")) cleanRel = cleanRel.substring(1);
-                File cand = new File(canonicalBase, cleanRel).getCanonicalFile();
-                if (cand.getPath().startsWith(basePrefix) && cand.isFile()) {
-                    return cand;
+                File matched = resolveRelativeFileStrictlyInsideDir(canonicalBase, relPath);
+                if (matched != null && matched.isFile()) {
+                    return matched;
                 }
             }
             List<File> files = collectMediaFilesSorted(canonicalBase);
@@ -747,6 +1060,33 @@ public final class KoraMediaVaultManager {
             if (c.isDirectory()) {
                 collectSubtitleFilesRecursive(c, out, visitedDirs);
             } else if (c.isFile() && isSubtitleFile(name)) {
+                out.add(c);
+            }
+        }
+    }
+
+    public static List<File> collectAttachmentFilesSorted(File itemDir) {
+        List<File> list = new ArrayList<>();
+        collectAttachmentFilesRecursive(itemDir, list, new HashSet<String>());
+        Collections.sort(list, (a, b) -> a.getAbsolutePath().compareToIgnoreCase(b.getAbsolutePath()));
+        return list;
+    }
+
+    private static void collectAttachmentFilesRecursive(File dir, List<File> out, Set<String> visitedDirs) {
+        if (dir == null || !dir.isDirectory()) return;
+        try {
+            String canon = dir.getCanonicalPath();
+            if (!visitedDirs.add(canon)) return;
+        } catch (Throwable ignored) {}
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File c : children) {
+            String name = c.getName();
+            if (name.startsWith(".") || "__MACOSX".equals(name)) continue;
+            if (c.isDirectory()) {
+                RonaVaultContract.ensureNoMediaSilent(c);
+                collectAttachmentFilesRecursive(c, out, visitedDirs);
+            } else if (c.isFile() && !isMediaFile(name) && !isSubtitleFile(name)) {
                 out.add(c);
             }
         }
@@ -942,7 +1282,8 @@ public final class KoraMediaVaultManager {
         ensureNoMediaRecursive(itemDir);
         List<File> mediaFiles = collectMediaFilesSorted(itemDir);
         List<File> subtitleFiles = collectSubtitleFilesSorted(itemDir);
-        if (mediaFiles.isEmpty() && subtitleFiles.isEmpty()) return null;
+        List<File> attachmentFiles = collectAttachmentFilesSorted(itemDir);
+        if (mediaFiles.isEmpty() && subtitleFiles.isEmpty() && attachmentFiles.isEmpty()) return null;
 
         File canonicalRoot = itemDir.getCanonicalFile();
         String rootPrefix = canonicalRoot.getPath() + File.separator;
@@ -965,8 +1306,10 @@ public final class KoraMediaVaultManager {
         if (resolvedTitle.isEmpty()) {
             if (mediaFiles.size() == 1) {
                 resolvedTitle = stripExtension(mediaFiles.get(0).getName());
-            } else if (mediaFiles.isEmpty() && subtitleFiles.size() == 1) {
+            } else if (mediaFiles.isEmpty() && subtitleFiles.size() == 1 && attachmentFiles.isEmpty()) {
                 resolvedTitle = stripExtension(subtitleFiles.get(0).getName());
+            } else if (mediaFiles.isEmpty() && subtitleFiles.isEmpty() && attachmentFiles.size() == 1) {
+                resolvedTitle = stripExtension(attachmentFiles.get(0).getName());
             } else {
                 resolvedTitle = itemDir.getName();
             }
@@ -1003,7 +1346,24 @@ public final class KoraMediaVaultManager {
             String rel = abs.startsWith(rootPrefix) ? abs.substring(rootPrefix.length()).replace('\\', '/') : mf.getName();
             allTrackRelPaths.add(rel);
         }
-        String commonWrapper = computeCommonWrapperFolder(allTrackRelPaths);
+        List<String> allAttachmentRelPaths = new ArrayList<>(attachmentFiles.size());
+        for (int i = 0; i < attachmentFiles.size(); i++) {
+            File af = attachmentFiles.get(i).getCanonicalFile();
+            String abs = af.getPath();
+            String rel = abs.startsWith(rootPrefix) ? abs.substring(rootPrefix.length()).replace('\\', '/') : af.getName();
+            allAttachmentRelPaths.add(rel);
+        }
+        List<String> allEntryRelPaths = new ArrayList<>(allTrackRelPaths.size() + allAttachmentRelPaths.size() + subPlan.standaloneSubtitles.size());
+        allEntryRelPaths.addAll(allTrackRelPaths);
+        allEntryRelPaths.addAll(allAttachmentRelPaths);
+        for (File sf : subPlan.standaloneSubtitles) {
+            String sAbs = safeCanonicalPath(sf);
+            String sRel = sAbs.startsWith(rootPrefix)
+                ? sAbs.substring(rootPrefix.length()).replace('\\', '/')
+                : sf.getName();
+            allEntryRelPaths.add(sRel);
+        }
+        String commonWrapper = computeCommonWrapperFolder(allEntryRelPaths);
         Set<String> distinctSubfolders = new HashSet<>();
 
         for (int i = 0; i < mediaFiles.size(); i++) {
@@ -1124,9 +1484,16 @@ public final class KoraMediaVaultManager {
             String sRel = sAbs.startsWith(rootPrefix)
                 ? sAbs.substring(rootPrefix.length()).replace('\\', '/')
                 : sf.getName();
+            String sDiskDir = extractDirPath(sRel);
+            String sDisplayDir = stripWrapperFolder(sDiskDir, commonWrapper);
+            if (!sDisplayDir.isEmpty()) {
+                distinctSubfolders.add(sDisplayDir);
+            }
             long sLen = sf.length();
             JSONObject sObj = new JSONObject();
             sObj.put("relPath", sRel);
+            sObj.put("folderPath", sDisplayDir);
+            sObj.put("diskFolderPath", sDiskDir);
             sObj.put("fileName", sf.getName());
             sObj.put("ext", getExtensionLower(sf.getName()));
             sObj.put("sizeBytes", sLen);
@@ -1136,12 +1503,46 @@ public final class KoraMediaVaultManager {
             totalBytes += sf.length();
         }
 
+        int imageCount = 0;
+        int documentCount = 0;
+        int archiveCount = 0;
+        int otherFileCount = 0;
+        JSONArray attachmentsArr = new JSONArray();
+        for (int i = 0; i < attachmentFiles.size(); i++) {
+            File af = attachmentFiles.get(i);
+            String aRel = allAttachmentRelPaths.get(i);
+            String aDiskDir = extractDirPath(aRel);
+            String aDisplayDir = stripWrapperFolder(aDiskDir, commonWrapper);
+            if (!aDisplayDir.isEmpty()) {
+                distinctSubfolders.add(aDisplayDir);
+            }
+            String aKind = classifyAttachmentKind(af.getName());
+            if ("image".equals(aKind)) imageCount++;
+            else if ("text".equals(aKind) || "pdf".equals(aKind)) documentCount++;
+            else if ("archive".equals(aKind)) archiveCount++;
+            else otherFileCount++;
+
+            long aLen = af.length();
+            totalBytes += aLen;
+
+            JSONObject aObj = new JSONObject();
+            aObj.put("relPath", aRel);
+            aObj.put("folderPath", aDisplayDir);
+            aObj.put("diskFolderPath", aDiskDir);
+            aObj.put("fileName", af.getName());
+            aObj.put("ext", getExtensionLower(af.getName()));
+            aObj.put("kind", aKind);
+            aObj.put("mimeType", guessMediaMimeType(af.getName()));
+            aObj.put("sizeBytes", aLen);
+            attachmentsArr.put(aObj);
+        }
+
         if (trackMetaDirty) {
             diskMeta.put("trackMeta", cachedTrackMeta);
             writeUtf8FileAtomic(metaFile, diskMeta.toString());
         }
 
-        String thumbDataUrl = loadOrGenerateThumbDataUrl(itemDir, firstVideo);
+        String thumbDataUrl = loadOrGenerateThumbDataUrl(itemDir, firstVideo, attachmentFiles);
         JSONObject primaryTrack = tracksArr.optJSONObject(0);
 
         JSONObject item = new JSONObject();
@@ -1160,6 +1561,14 @@ public final class KoraMediaVaultManager {
         item.put("hasExternalSubtitle", !subtitleFiles.isEmpty());
         if (standaloneSubArr.length() > 0) {
             item.put("standaloneSubtitles", standaloneSubArr);
+        }
+        item.put("attachmentCount", attachmentFiles.size());
+        item.put("imageCount", imageCount);
+        item.put("documentCount", documentCount);
+        item.put("archiveCount", archiveCount);
+        item.put("otherFileCount", otherFileCount);
+        if (attachmentsArr.length() > 0) {
+            item.put("attachments", attachmentsArr);
         }
         item.put("totalSizeBytes", totalBytes);
         item.put("durationSec", primaryTrack != null ? primaryTrack.optDouble("durationSec", 0.0) : 0.0);
@@ -1315,7 +1724,11 @@ public final class KoraMediaVaultManager {
                 rawName = "media_" + (imported + 1) + ".mp4";
             }
             String safeName = sanitizeFileName(rawName);
-            if (!isMediaFile(safeName) && !isSubtitleFile(safeName)) {
+            if (!isMediaFile(safeName)
+                && !isSubtitleFile(safeName)
+                && !isImageExtension(safeName)
+                && !isTextDocumentExtension(safeName)
+                && !isPdfExtension(safeName)) {
                 continue;
             }
             File outFile = uniqueTargetFile(destDir, safeName);
@@ -1328,11 +1741,9 @@ public final class KoraMediaVaultManager {
                 }
             }
             if (outFile.length() > 0L) {
-                if (isMediaFile(outFile.getName())) {
-                    imported++;
-                    if (firstTitle.isEmpty()) {
-                        firstTitle = stripExtension(outFile.getName());
-                    }
+                imported++;
+                if (firstTitle.isEmpty() || (isMediaFile(outFile.getName()) && !isMediaFile(firstTitle))) {
+                    firstTitle = stripExtension(outFile.getName());
                 }
             } else {
                 //noinspection ResultOfMethodCallIgnored
@@ -1342,7 +1753,7 @@ public final class KoraMediaVaultManager {
 
         if (imported == 0) {
             deleteDirRecursive(destDir);
-            throw new IOException("지원되는 영상 또는 오디오 파일이 없습니다.");
+            throw new IOException("지원되는 미디어, 자막, 이미지 또는 문서 파일이 없습니다.");
         }
 
         String title = (explicitTitle != null && !explicitTitle.trim().isEmpty())
@@ -1358,26 +1769,223 @@ public final class KoraMediaVaultManager {
     // ==================== External Player Handoff (FileProvider) ====================
 
     public static Uri launchExternalPlayer(Context ctx, File mediaFile) throws Exception {
-        if (ctx == null || mediaFile == null || !mediaFile.isFile()) {
-            throw new IOException("재생할 미디어 파일을 찾을 수 없습니다.");
+        if (ctx == null || mediaFile == null) {
+            throw new IOException("열 파일을 찾을 수 없습니다.");
         }
-        File canonicalMedia = mediaFile.getCanonicalFile();
+        File resolved = resolveExistingFileWithUnicodeFallback(mediaFile);
+        if (resolved == null || !resolved.isFile()) {
+            throw new IOException("열 파일을 찾을 수 없습니다.");
+        }
+        File canonicalMedia = resolved.getCanonicalFile();
         String authority = ctx.getPackageName() + ".fileprovider";
         Uri contentUri = FileProvider.getUriForFile(ctx, authority, canonicalMedia);
         String mime = guessMediaMimeType(canonicalMedia.getName());
+        if ("application/octet-stream".equals(mime)) {
+            mime = "*/*";
+        }
+        boolean isAudioOrVideo = isMediaFile(canonicalMedia.getName());
+        String chooserTitle = isAudioOrVideo ? "외부 플레이어로 열기" : "외부 앱으로 열기";
 
         Intent viewIntent = new Intent(Intent.ACTION_VIEW);
         viewIntent.setDataAndType(contentUri, mime);
         viewIntent.setClipData(ClipData.newRawUri("", contentUri));
         viewIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
 
-        Intent chooser = Intent.createChooser(viewIntent, "외부 미디어 플레이어로 열기");
+        Intent chooser = Intent.createChooser(viewIntent, chooserTitle);
         chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
         ctx.startActivity(chooser);
         return contentUri;
     }
 
+    // ==================== In-App Text Reader & PDF Renderer ====================
+
+    public static final class DecodedTextResult {
+        public final String text;
+        public final String charset;
+
+        public DecodedTextResult(String text, String charset) {
+            this.text = text != null ? text : "";
+            this.charset = charset != null ? charset : "UTF-8";
+        }
+    }
+
+    public static JSONObject readVaultTextFile(
+        Context ctx,
+        String itemId,
+        String relPath,
+        String preferredCharset,
+        int maxBytes
+    ) throws IOException {
+        File target = resolveVaultFile(ctx, itemId, relPath);
+        if (target == null || !target.isFile()) {
+            throw new IOException("요청한 문서 파일을 찾을 수 없습니다.");
+        }
+        long totalLen = target.length();
+        int cap = maxBytes > 0 ? Math.min(maxBytes, 2 * 1024 * 1024) : (512 * 1024);
+        int toRead = (int) Math.min(totalLen, (long) cap);
+        byte[] bytes = new byte[toRead];
+        int read = 0;
+        try (FileInputStream fis = new FileInputStream(target)) {
+            while (read < toRead) {
+                int n = fis.read(bytes, read, toRead - read);
+                if (n <= 0) break;
+                read += n;
+            }
+        }
+        if (read < toRead) {
+            bytes = Arrays.copyOf(bytes, read);
+        }
+        DecodedTextResult decoded = decodeTextBytesWithCharsetInfo(bytes, preferredCharset);
+        JSONObject out = new JSONObject();
+        try {
+            out.put("text", decoded.text);
+            out.put("charset", decoded.charset);
+            out.put("fileName", target.getName());
+            out.put("mimeType", guessMediaMimeType(target.getName()));
+            out.put("sizeBytes", totalLen);
+            out.put("truncated", totalLen > (long) read);
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    public static JSONObject getPdfInfo(Context ctx, String itemId, String relPath) throws IOException {
+        File target = resolveVaultFile(ctx, itemId, relPath);
+        if (target == null || !target.isFile()) {
+            throw new IOException("PDF 파일을 찾을 수 없습니다.");
+        }
+        ParcelFileDescriptor pfd = null;
+        PdfRenderer renderer = null;
+        try {
+            pfd = ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_READ_ONLY);
+            renderer = new PdfRenderer(pfd);
+            int pageCount = renderer.getPageCount();
+            JSONObject out = new JSONObject();
+            try {
+                out.put("pageCount", pageCount);
+                out.put("fileName", target.getName());
+                out.put("sizeBytes", target.length());
+            } catch (Exception ignored) {}
+            return out;
+        } catch (Throwable err) {
+            throw new IOException("PDF 문서를 열 수 없습니다: " + (err.getMessage() != null ? err.getMessage() : err.getClass().getSimpleName()));
+        } finally {
+            if (renderer != null) {
+                try { renderer.close(); } catch (Throwable ignored) {}
+            }
+            if (pfd != null) {
+                try { pfd.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    public static JSONObject renderPdfPage(
+        Context ctx,
+        String itemId,
+        String relPath,
+        int pageIndex,
+        int maxWidth
+    ) throws IOException {
+        File target = resolveVaultFile(ctx, itemId, relPath);
+        if (target == null || !target.isFile()) {
+            throw new IOException("PDF 파일을 찾을 수 없습니다.");
+        }
+        int targetMaxW = maxWidth > 0 ? Math.max(320, Math.min(2200, maxWidth)) : 1440;
+        ParcelFileDescriptor pfd = null;
+        PdfRenderer renderer = null;
+        PdfRenderer.Page page = null;
+        Bitmap bmp = null;
+        try {
+            pfd = ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_READ_ONLY);
+            renderer = new PdfRenderer(pfd);
+            int pageCount = renderer.getPageCount();
+            if (pageCount <= 0) {
+                throw new IOException("PDF 문서에 표시할 페이지가 없습니다.");
+            }
+            int safeIndex = Math.max(0, Math.min(pageCount - 1, pageIndex));
+            page = renderer.openPage(safeIndex);
+            int origW = Math.max(1, page.getWidth());
+            int origH = Math.max(1, page.getHeight());
+            float scale = Math.min((float) targetMaxW / (float) origW, 3.0f);
+            int renderW = Math.max(120, Math.min(2200, Math.round(origW * scale)));
+            int renderH = Math.max(120, Math.min(3400, Math.round(origH * scale)));
+            bmp = Bitmap.createBitmap(renderW, renderH, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(bmp);
+            canvas.drawColor(Color.WHITE);
+            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            bmp.compress(Bitmap.CompressFormat.JPEG, 86, baos);
+            String dataUrl = "data:image/jpeg;base64," + Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
+
+            JSONObject out = new JSONObject();
+            try {
+                out.put("pageIndex", safeIndex);
+                out.put("pageCount", pageCount);
+                out.put("width", renderW);
+                out.put("height", renderH);
+                out.put("dataUrl", dataUrl);
+            } catch (Exception ignored) {}
+            return out;
+        } catch (IOException io) {
+            throw io;
+        } catch (Throwable err) {
+            throw new IOException("PDF 페이지 렌더링 오류: " + (err.getMessage() != null ? err.getMessage() : err.getClass().getSimpleName()));
+        } finally {
+            if (bmp != null) {
+                try { bmp.recycle(); } catch (Throwable ignored) {}
+            }
+            if (page != null) {
+                try { page.close(); } catch (Throwable ignored) {}
+            }
+            if (renderer != null) {
+                try { renderer.close(); } catch (Throwable ignored) {}
+            }
+            if (pfd != null) {
+                try { pfd.close(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
     // ==================== WebView & Loopback HTTP 206 Range Streaming ====================
+
+    public static String encodeUrlPathSegment(String segment) {
+        if (segment == null || segment.isEmpty()) return "";
+        try {
+            return URLEncoder.encode(segment, "UTF-8").replace("+", "%20");
+        } catch (Exception ignored) {
+            return segment;
+        }
+    }
+
+    /**
+     * RFC 3986 path-segment percent decoder. Unlike {@link java.net.URLDecoder},
+     * literal '+' characters are preserved verbatim and malformed '%' sequences never throw.
+     */
+    public static String decodeUrlPathSegment(String encoded) {
+        if (encoded == null || encoded.isEmpty()) return "";
+        if (encoded.indexOf('%') < 0) return encoded;
+        int len = encoded.length();
+        ByteArrayOutputStream out = new ByteArrayOutputStream(len);
+        for (int i = 0; i < len; i++) {
+            char c = encoded.charAt(i);
+            if (c == '%' && i + 2 < len) {
+                int hi = Character.digit(encoded.charAt(i + 1), 16);
+                int lo = Character.digit(encoded.charAt(i + 2), 16);
+                if (hi >= 0 && lo >= 0) {
+                    out.write((hi << 4) | lo);
+                    i += 2;
+                    continue;
+                }
+            }
+            if (c < 0x80) {
+                out.write((byte) c);
+            } else {
+                byte[] utf8 = String.valueOf(c).getBytes(StandardCharsets.UTF_8);
+                out.write(utf8, 0, utf8.length);
+            }
+        }
+        return new String(out.toByteArray(), StandardCharsets.UTF_8);
+    }
 
     public static WebResourceResponse tryServeWebViewMediaRequest(Context ctx, WebResourceRequest request) {
         if (ctx == null || request == null) return null;
@@ -1387,18 +1995,26 @@ public final class KoraMediaVaultManager {
         if (host == null || !("localhost".equalsIgnoreCase(host) || "127.0.0.1".equalsIgnoreCase(host))) {
             return null;
         }
-        String path = uri.getPath();
+        String rawEncodedPath = uri.getEncodedPath();
+        String path = (rawEncodedPath != null && !rawEncodedPath.isEmpty()) ? rawEncodedPath : uri.getPath();
         if (path == null || !path.startsWith("/rona-media/")) {
             return null;
         }
         String rem = path.substring("/rona-media/".length());
         int slash = rem.indexOf('/');
-        String itemId = slash >= 0 ? rem.substring(0, slash) : rem;
-        String relPath = slash >= 0 ? rem.substring(slash + 1) : "";
-        File target = resolveTrackFile(ctx, itemId, 0, relPath);
+        String itemId = decodeUrlPathSegment(slash >= 0 ? rem.substring(0, slash) : rem);
+        String encodedRel = slash >= 0 ? rem.substring(slash + 1) : "";
+        String[] segs = encodedRel.isEmpty() ? new String[0] : encodedRel.split("/");
+        StringBuilder decodedRel = new StringBuilder();
+        for (int i = 0; i < segs.length; i++) {
+            if (i > 0) decodedRel.append('/');
+            decodedRel.append(decodeUrlPathSegment(segs[i]));
+        }
+        File target = resolveVaultFile(ctx, itemId, decodedRel.toString());
         if (target == null || !target.isFile()) {
             Map<String, String> h404 = new HashMap<>();
             h404.put("Cache-Control", "no-store");
+            h404.put("Access-Control-Allow-Origin", "*");
             return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", h404, new ByteArrayInputStream(new byte[0]));
         }
 
@@ -1407,6 +2023,7 @@ public final class KoraMediaVaultManager {
         Map<String, String> headers = new HashMap<>();
         headers.put("Cache-Control", "no-store");
         headers.put("Accept-Ranges", "bytes");
+        headers.put("Access-Control-Allow-Origin", "*");
 
         Map<String, String> reqHeaders = request.getRequestHeaders();
         String rangeHeader = reqHeaders != null
@@ -1463,10 +2080,10 @@ public final class KoraMediaVaultManager {
         StringBuilder encodedRel = new StringBuilder();
         for (int i = 0; i < segs.length; i++) {
             if (i > 0) encodedRel.append('/');
-            encodedRel.append(URLEncoder.encode(segs[i], "UTF-8").replace("+", "%20"));
+            encodedRel.append(encodeUrlPathSegment(segs[i]));
         }
         return "http://127.0.0.1:" + sRangeServerPort + "/media/" + sRangeAuthToken + "/"
-            + URLEncoder.encode(itemId, "UTF-8") + "/" + encodedRel;
+            + encodeUrlPathSegment(itemId) + "/" + encodedRel;
     }
 
     public static String buildWebViewRangeUrl(Context ctx, String itemId, File targetFile) throws IOException {
@@ -1483,9 +2100,9 @@ public final class KoraMediaVaultManager {
         StringBuilder encodedRel = new StringBuilder();
         for (int i = 0; i < segs.length; i++) {
             if (i > 0) encodedRel.append('/');
-            encodedRel.append(URLEncoder.encode(segs[i], "UTF-8").replace("+", "%20"));
+            encodedRel.append(encodeUrlPathSegment(segs[i]));
         }
-        return "/rona-media/" + URLEncoder.encode(itemId, "UTF-8") + "/" + encodedRel;
+        return "/rona-media/" + encodeUrlPathSegment(itemId) + "/" + encodedRel;
     }
 
     private static void ensureLoopbackRangeServerStarted(Context ctx) throws IOException {
@@ -1555,16 +2172,16 @@ public final class KoraMediaVaultManager {
                 writeSimpleHttpError(rawOut, 404, "Not Found");
                 return;
             }
-            String itemId = URLDecoder.decode(rem.substring(0, slash), "UTF-8");
+            String itemId = decodeUrlPathSegment(rem.substring(0, slash));
             String encodedRel = rem.substring(slash + 1);
             String[] segs = encodedRel.split("/");
             StringBuilder decodedRel = new StringBuilder();
             for (int i = 0; i < segs.length; i++) {
                 if (i > 0) decodedRel.append('/');
-                decodedRel.append(URLDecoder.decode(segs[i], "UTF-8"));
+                decodedRel.append(decodeUrlPathSegment(segs[i]));
             }
 
-            File target = resolveTrackFile(sAppContext, itemId, 0, decodedRel.toString());
+            File target = resolveVaultFile(sAppContext, itemId, decodedRel.toString());
             if (target == null || !target.isFile()) {
                 writeSimpleHttpError(rawOut, 404, "Not Found");
                 return;
@@ -1695,9 +2312,22 @@ public final class KoraMediaVaultManager {
     // ==================== Metadata & Thumbnail Helpers ====================
 
     private static void probeMediaDurationAndSize(File file, boolean isVideo, int[] outDims, double[] outDurationSec) {
-        MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+        if (file == null || !file.isFile() || file.length() <= 0L) return;
+        String ext = getExtensionLower(file.getName());
+        if (MMR_SKIP_EXTENSIONS.contains(ext)) {
+            return;
+        }
+        MediaMetadataRetriever mmr = null;
         try {
-            mmr.setDataSource(file.getAbsolutePath());
+            mmr = new MediaMetadataRetriever();
+            boolean opened = false;
+            try (FileInputStream fis = new FileInputStream(file)) {
+                mmr.setDataSource(fis.getFD());
+                opened = true;
+            } catch (Throwable ignored) {}
+            if (!opened) {
+                mmr.setDataSource(file.getAbsolutePath());
+            }
             String dur = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
             if (dur != null) {
                 long ms = Long.parseLong(dur.trim());
@@ -1711,11 +2341,41 @@ public final class KoraMediaVaultManager {
             }
         } catch (Throwable ignored) {
         } finally {
-            try { mmr.release(); } catch (Throwable ignored) {}
+            if (mmr != null) {
+                try { mmr.release(); } catch (Throwable ignored) {}
+            }
         }
     }
 
-    private static String loadOrGenerateThumbDataUrl(File itemDir, File videoFile) {
+    private static boolean isRasterCoverCandidate(File f) {
+        if (f == null || !f.isFile() || f.length() <= 0L || f.length() > 8L * 1024L * 1024L) return false;
+        String ext = getExtensionLower(f.getName());
+        return "jpg".equals(ext) || "jpeg".equals(ext) || "png".equals(ext)
+            || "webp".equals(ext) || "bmp".equals(ext) || "jfif".equals(ext);
+    }
+
+    private static String trySaveThumbFromImageFile(File imgFile, File thumbCacheFile) {
+        if (!isRasterCoverCandidate(imgFile)) return "";
+        try {
+            Bitmap decoded = decodeSampledBitmap(imgFile, 440);
+            if (decoded != null) {
+                try {
+                    byte[] jpg = scaleAndCompressJpeg(decoded, 440);
+                    if (jpg != null) {
+                        try (FileOutputStream fos = new FileOutputStream(thumbCacheFile)) {
+                            fos.write(jpg);
+                        }
+                        return "data:image/jpeg;base64," + Base64.encodeToString(jpg, Base64.NO_WRAP);
+                    }
+                } finally {
+                    decoded.recycle();
+                }
+            }
+        } catch (Throwable ignored) {}
+        return "";
+    }
+
+    private static String loadOrGenerateThumbDataUrl(File itemDir, File videoFile, List<File> attachmentFiles) {
         File thumbFile = new File(itemDir, THUMB_CACHE_FILE);
         if (thumbFile.isFile() && thumbFile.length() > 64L && thumbFile.length() < 512 * 1024L) {
             try {
@@ -1723,56 +2383,72 @@ public final class KoraMediaVaultManager {
                 return "data:image/jpeg;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP);
             } catch (Throwable ignored) {}
         }
-        // Check for folder cover image first (cover.jpg/png/webp)
+        // 1. Check for root folder cover image first (cover/poster/thumb/folder)
         File[] children = itemDir.listFiles();
         if (children != null) {
             for (File c : children) {
                 if (!c.isFile() || c.getName().startsWith(".")) continue;
                 String lower = c.getName().toLowerCase(Locale.ROOT);
-                if ((lower.startsWith("cover.") || lower.startsWith("poster.") || lower.startsWith("thumb.") || lower.startsWith("folder."))
-                    && (lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp"))
-                    && c.length() <= 2L * 1024L * 1024L) {
-                    try {
-                        Bitmap decoded = decodeSampledBitmap(c, 440);
-                        if (decoded != null) {
-                            try {
-                                byte[] jpg = scaleAndCompressJpeg(decoded, 440);
-                                if (jpg != null) {
-                                    try (FileOutputStream fos = new FileOutputStream(thumbFile)) {
-                                        fos.write(jpg);
-                                    }
-                                    return "data:image/jpeg;base64," + Base64.encodeToString(jpg, Base64.NO_WRAP);
-                                }
-                            } finally {
-                                decoded.recycle();
-                            }
-                        }
-                    } catch (Throwable ignored) {}
+                if (lower.startsWith("cover.") || lower.startsWith("poster.") || lower.startsWith("thumb.") || lower.startsWith("folder.")) {
+                    String dataUrl = trySaveThumbFromImageFile(c, thumbFile);
+                    if (!dataUrl.isEmpty()) return dataUrl;
                 }
             }
         }
-        if (videoFile == null || !videoFile.isFile()) return "";
-        MediaMetadataRetriever mmr = new MediaMetadataRetriever();
-        try {
-            mmr.setDataSource(videoFile.getAbsolutePath());
-            Bitmap frame = mmr.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
-            if (frame == null) frame = mmr.getFrameAtTime(-1L);
-            if (frame != null) {
-                try {
-                    byte[] jpg = scaleAndCompressJpeg(frame, 440);
-                    if (jpg != null) {
-                        try (FileOutputStream fos = new FileOutputStream(thumbFile)) {
-                            fos.write(jpg);
+        // 2. Video frame via MediaMetadataRetriever (skipping unsupported exotic extensions)
+        if (videoFile != null && videoFile.isFile() && !MMR_SKIP_EXTENSIONS.contains(getExtensionLower(videoFile.getName()))) {
+            MediaMetadataRetriever mmr = null;
+            try {
+                mmr = new MediaMetadataRetriever();
+                boolean opened = false;
+                try (FileInputStream fis = new FileInputStream(videoFile)) {
+                    mmr.setDataSource(fis.getFD());
+                    opened = true;
+                } catch (Throwable ignored) {}
+                if (!opened) {
+                    mmr.setDataSource(videoFile.getAbsolutePath());
+                }
+                Bitmap frame = mmr.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                if (frame == null) frame = mmr.getFrameAtTime(-1L);
+                if (frame != null) {
+                    try {
+                        byte[] jpg = scaleAndCompressJpeg(frame, 440);
+                        if (jpg != null) {
+                            try (FileOutputStream fos = new FileOutputStream(thumbFile)) {
+                                fos.write(jpg);
+                            }
+                            return "data:image/jpeg;base64," + Base64.encodeToString(jpg, Base64.NO_WRAP);
                         }
-                        return "data:image/jpeg;base64," + Base64.encodeToString(jpg, Base64.NO_WRAP);
+                    } finally {
+                        frame.recycle();
                     }
-                } finally {
-                    frame.recycle();
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (mmr != null) {
+                    try { mmr.release(); } catch (Throwable ignored) {}
                 }
             }
-        } catch (Throwable ignored) {
-        } finally {
-            try { mmr.release(); } catch (Throwable ignored) {}
+        }
+        // 3. Fallback to bundled cover/artwork image in attachments (useful for voice packs and booklets)
+        if (attachmentFiles != null && !attachmentFiles.isEmpty()) {
+            File namedCover = null;
+            File firstRaster = null;
+            for (File af : attachmentFiles) {
+                if (!isRasterCoverCandidate(af)) continue;
+                if (firstRaster == null) firstRaster = af;
+                String lower = af.getName().toLowerCase(Locale.ROOT);
+                if (lower.contains("cover") || lower.contains("poster") || lower.contains("jacket")
+                    || lower.contains("thumb") || lower.contains("folder") || lower.contains("front")) {
+                    namedCover = af;
+                    break;
+                }
+            }
+            File chosen = namedCover != null ? namedCover : firstRaster;
+            if (chosen != null) {
+                String dataUrl = trySaveThumbFromImageFile(chosen, thumbFile);
+                if (!dataUrl.isEmpty()) return dataUrl;
+            }
         }
         return "";
     }
@@ -1911,33 +2587,175 @@ public final class KoraMediaVaultManager {
     }
 
     private static String decodeSubtitleBytes(byte[] bytes) {
-        if (bytes == null || bytes.length == 0) return "";
+        return decodeTextBytesWithCharsetInfo(bytes, "auto").text;
+    }
+
+    public static DecodedTextResult decodeTextBytesWithCharsetInfo(byte[] bytes, String preferredCharset) {
+        if (bytes == null || bytes.length == 0) {
+            return new DecodedTextResult("", "UTF-8");
+        }
+        String pref = preferredCharset != null ? preferredCharset.trim() : "";
+        if (!pref.isEmpty() && !"auto".equalsIgnoreCase(pref)) {
+            String normalizedPref = normalizeRequestedCharsetName(pref);
+            try {
+                Charset cs = Charset.forName(normalizedPref);
+                int offset = 0;
+                if (StandardCharsets.UTF_8.equals(cs)
+                    && bytes.length >= 3
+                    && (bytes[0] & 0xFF) == 0xEF && (bytes[1] & 0xFF) == 0xBB && (bytes[2] & 0xFF) == 0xBF) {
+                    offset = 3;
+                } else if ((StandardCharsets.UTF_16LE.equals(cs) || StandardCharsets.UTF_16.equals(cs))
+                    && bytes.length >= 2 && (bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xFE) {
+                    offset = 2;
+                    cs = StandardCharsets.UTF_16LE;
+                } else if ((StandardCharsets.UTF_16BE.equals(cs) || StandardCharsets.UTF_16.equals(cs))
+                    && bytes.length >= 2 && (bytes[0] & 0xFF) == 0xFE && (bytes[1] & 0xFF) == 0xFF) {
+                    offset = 2;
+                    cs = StandardCharsets.UTF_16BE;
+                }
+                return new DecodedTextResult(new String(bytes, offset, bytes.length - offset, cs), displayCharsetLabel(normalizedPref));
+            } catch (Throwable ignored) {}
+        }
+
+        // 1. BOM checks
         if (bytes.length >= 3 && (bytes[0] & 0xFF) == 0xEF && (bytes[1] & 0xFF) == 0xBB && (bytes[2] & 0xFF) == 0xBF) {
-            return new String(bytes, 3, bytes.length - 3, StandardCharsets.UTF_8);
+            return new DecodedTextResult(new String(bytes, 3, bytes.length - 3, StandardCharsets.UTF_8), "UTF-8");
         }
         if (bytes.length >= 2 && (bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xFE) {
-            return new String(bytes, 2, bytes.length - 2, StandardCharsets.UTF_16LE);
+            return new DecodedTextResult(new String(bytes, 2, bytes.length - 2, StandardCharsets.UTF_16LE), "UTF-16LE");
         }
         if (bytes.length >= 2 && (bytes[0] & 0xFF) == 0xFE && (bytes[1] & 0xFF) == 0xFF) {
-            return new String(bytes, 2, bytes.length - 2, StandardCharsets.UTF_16BE);
+            return new DecodedTextResult(new String(bytes, 2, bytes.length - 2, StandardCharsets.UTF_16BE), "UTF-16BE");
         }
+
+        // 2. BOM-less UTF-16 heuristic (null byte cadence)
+        if (bytes.length >= 4 && (bytes.length % 2 == 0)) {
+            int checkLen = Math.min(bytes.length, 512);
+            int evenZeros = 0;
+            int oddZeros = 0;
+            int pairs = checkLen / 2;
+            for (int i = 0; i + 1 < checkLen; i += 2) {
+                if (bytes[i] == 0) evenZeros++;
+                if (bytes[i + 1] == 0) oddZeros++;
+            }
+            if (oddZeros >= pairs * 0.35 && evenZeros < pairs * 0.1) {
+                return new DecodedTextResult(new String(bytes, StandardCharsets.UTF_16LE), "UTF-16LE");
+            }
+            if (evenZeros >= pairs * 0.35 && oddZeros < pairs * 0.1) {
+                return new DecodedTextResult(new String(bytes, StandardCharsets.UTF_16BE), "UTF-16BE");
+            }
+        }
+
+        // 3. Strict UTF-8 check
         try {
             CharsetDecoder utf8 = StandardCharsets.UTF_8.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPORT)
                 .onUnmappableCharacter(CodingErrorAction.REPORT);
-            return utf8.decode(ByteBuffer.wrap(bytes)).toString();
-        } catch (CharacterCodingException ignored) {
-            for (String csName : new String[] { "x-windows-949", "MS932", "GBK", "Big5" }) {
-                try {
-                    Charset cs = Charset.forName(csName);
-                    CharsetDecoder dec = cs.newDecoder()
-                        .onMalformedInput(CodingErrorAction.REPORT)
-                        .onUnmappableCharacter(CodingErrorAction.REPORT);
-                    return dec.decode(ByteBuffer.wrap(bytes)).toString();
-                } catch (Throwable ignored2) {}
-            }
-            return new String(bytes, StandardCharsets.UTF_8);
+            return new DecodedTextResult(utf8.decode(ByteBuffer.wrap(bytes)).toString(), "UTF-8");
+        } catch (CharacterCodingException ignored) {}
+
+        // 4. Score CJK legacy encodings (CP949 / Shift-JIS / GBK / Big5)
+        String[] candidates = new String[] { "x-windows-949", "MS932", "GBK", "Big5" };
+        String bestText = null;
+        String bestLabel = "UTF-8";
+        int bestScore = Integer.MIN_VALUE;
+
+        for (String csName : candidates) {
+            try {
+                Charset cs = Charset.forName(csName);
+                CharsetDecoder dec = cs.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT);
+                String decoded = dec.decode(ByteBuffer.wrap(bytes)).toString();
+                int score = scoreDecodedLegacyCjk(decoded, csName);
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestText = decoded;
+                    bestLabel = displayCharsetLabel(csName);
+                }
+            } catch (Throwable ignored2) {}
         }
+        if (bestText != null) {
+            return new DecodedTextResult(bestText, bestLabel);
+        }
+
+        // 5. Permissive fallback when a few stray invalid bytes exist
+        for (String csName : candidates) {
+            try {
+                Charset cs = Charset.forName(csName);
+                String decoded = new String(bytes, cs);
+                int score = scoreDecodedLegacyCjk(decoded, csName);
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestText = decoded;
+                    bestLabel = displayCharsetLabel(csName);
+                }
+            } catch (Throwable ignored3) {}
+        }
+        if (bestText != null) {
+            return new DecodedTextResult(bestText, bestLabel);
+        }
+        return new DecodedTextResult(new String(bytes, StandardCharsets.UTF_8), "UTF-8");
+    }
+
+    private static String normalizeRequestedCharsetName(String pref) {
+        String lower = pref.toLowerCase(Locale.ROOT);
+        if ("cp949".equals(lower) || "euc-kr".equals(lower) || "ms949".equals(lower)) return "x-windows-949";
+        if ("shift-jis".equals(lower) || "shift_jis".equals(lower) || "sjis".equals(lower) || "ms932".equals(lower)) return "MS932";
+        if ("gbk".equals(lower) || "gb2312".equals(lower) || "gb18030".equals(lower)) return "GBK";
+        if ("big5".equals(lower)) return "Big5";
+        if ("utf-16".equals(lower) || "utf16".equals(lower)) return "UTF-16";
+        if ("utf-16le".equals(lower)) return "UTF-16LE";
+        if ("utf-16be".equals(lower)) return "UTF-16BE";
+        return "UTF-8";
+    }
+
+    private static String displayCharsetLabel(String csName) {
+        if ("x-windows-949".equalsIgnoreCase(csName)) return "CP949";
+        if ("MS932".equalsIgnoreCase(csName)) return "Shift-JIS";
+        if ("GBK".equalsIgnoreCase(csName)) return "GBK";
+        if ("Big5".equalsIgnoreCase(csName)) return "Big5";
+        return csName.toUpperCase(Locale.ROOT);
+    }
+
+    private static int scoreDecodedLegacyCjk(String text, String csName) {
+        if (text == null || text.isEmpty()) return 0;
+        int limit = Math.min(text.length(), 4096);
+        int hangul = 0;
+        int kana = 0;
+        int cjk = 0;
+        int halfKana = 0;
+        int replacement = 0;
+        int weirdCtrl = 0;
+        int cjkPunct = 0;
+        for (int i = 0; i < limit; i++) {
+            char c = text.charAt(i);
+            if (c == '\uFFFD') {
+                replacement++;
+            } else if (c < 0x20 && c != '\n' && c != '\r' && c != '\t') {
+                weirdCtrl++;
+            } else if (c >= 0xAC00 && c <= 0xD7A3) {
+                hangul++;
+            } else if ((c >= 0x3040 && c <= 0x309F) || (c >= 0x30A0 && c <= 0x30FF)) {
+                kana++;
+            } else if (c >= 0x4E00 && c <= 0x9FFF) {
+                cjk++;
+            } else if (c >= 0xFF61 && c <= 0xFF9F) {
+                halfKana++;
+            } else if ((c >= 0x3000 && c <= 0x303F) || (c >= 0xFF01 && c <= 0xFF60)) {
+                cjkPunct++;
+            }
+        }
+        int score = cjkPunct * 3 - replacement * 40 - weirdCtrl * 25 - halfKana * 6;
+        if ("MS932".equals(csName)) {
+            score += kana * 10 + cjk * 4 - hangul * 15;
+        } else if ("x-windows-949".equals(csName)) {
+            // Genuine Korean text has dense Hangul; Shift-JIS bytes decoded as CP949 often mix stray Hangul + CJK
+            score += hangul * 8 + cjk * 2 - kana * 4;
+        } else if ("GBK".equals(csName) || "Big5".equals(csName)) {
+            score += cjk * 6 - hangul * 12 - kana * 6;
+        }
+        return score;
     }
 
     private static byte[] readFileBytes(File file) throws IOException {

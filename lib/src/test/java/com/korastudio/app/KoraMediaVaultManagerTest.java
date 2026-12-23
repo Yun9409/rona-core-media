@@ -200,4 +200,176 @@ public class KoraMediaVaultManagerTest {
         assertTrue(KoraMediaSubtitleBatchTranslator.isLikelyKoreanCues(translated));
         assertTrue(KoraMediaSubtitleBatchTranslator.buildStandardSrtContent(translated).contains("00:00:02,000 --> 00:00:03,000"));
     }
+
+    @Test
+    public void recognizesExpandedLibVlcVideoAudioSubtitleAndAttachmentExtensions() throws Exception {
+        // Expanded video extensions
+        String[] extraVideos = {
+            "clip.mts", "clip.m2v", "clip.ts", "clip.tp", "clip.trp", "clip.rmvb", "clip.rm",
+            "clip.asf", "clip.divx", "clip.f4v", "clip.vob", "clip.ifo", "clip.3g2", "clip.3gpp",
+            "clip.mxf", "clip.dv", "clip.dat", "clip.nsv", "clip.amv", "clip.mp2v", "clip.mpv2", "clip.ogm"
+        };
+        for (String name : extraVideos) {
+            assertTrue("Expected video: " + name, KoraMediaVaultManager.isVideoExtension(name));
+            assertTrue("Expected media: " + name, KoraMediaVaultManager.isMediaFile(name));
+            assertFalse("Must not be audio: " + name, KoraMediaVaultManager.isAudioExtension(name));
+        }
+
+        // Expanded audio extensions
+        String[] extraAudios = {
+            "track.aif", "track.aifc", "track.m4b", "track.m4p", "track.m4r", "track.mka",
+            "track.ape", "track.tta", "track.wv", "track.tak", "track.dsf", "track.dff",
+            "track.amr", "track.awb", "track.ac3", "track.eac3", "track.dts", "track.mp2",
+            "track.mpa", "track.mp1", "track.spx", "track.caf", "track.mid", "track.midi",
+            "track.rmi", "track.mpc", "track.au", "track.snd", "track.ra", "track.voc"
+        };
+        for (String name : extraAudios) {
+            assertTrue("Expected audio: " + name, KoraMediaVaultManager.isAudioExtension(name));
+            assertTrue("Expected media: " + name, KoraMediaVaultManager.isMediaFile(name));
+            assertFalse("Must not be video: " + name, KoraMediaVaultManager.isVideoExtension(name));
+        }
+
+        // Expanded subtitle & translatable extensions
+        String[] extraSubs = { "voice.lrc", "voice.sbv", "voice.ttml", "voice.dfxp" };
+        for (String name : extraSubs) {
+            assertTrue("Expected subtitle: " + name, KoraMediaVaultManager.isSubtitleFile(name));
+            assertTrue("Expected translatable: " + name, KoraMediaVaultManager.isTranslatableSubtitleFile(name));
+        }
+        assertTrue(KoraMediaVaultManager.isKoreanSubtitleFileNamePublic("track01.ko.lrc"));
+        assertTrue(KoraMediaVaultManager.isKoreanSubtitleFileNamePublic("track01.kr.ttml"));
+        assertFalse(KoraMediaVaultManager.isKoreanSubtitleFileNamePublic("track01.ja.lrc"));
+
+        // Attachment classification & collection
+        assertEquals("image", KoraMediaVaultManager.classifyAttachmentKind("cover.heic"));
+        assertEquals("image", KoraMediaVaultManager.classifyAttachmentKind("art.avif"));
+        assertEquals("image", KoraMediaVaultManager.classifyAttachmentKind("logo.svg"));
+        assertEquals("text", KoraMediaVaultManager.classifyAttachmentKind("script.txt"));
+        assertEquals("text", KoraMediaVaultManager.classifyAttachmentKind("tracklist.cue"));
+        assertEquals("text", KoraMediaVaultManager.classifyAttachmentKind("readme.html"));
+        assertEquals("pdf", KoraMediaVaultManager.classifyAttachmentKind("booklet.pdf"));
+        assertEquals("archive", KoraMediaVaultManager.classifyAttachmentKind("bonus_pack.zip"));
+        assertEquals("other", KoraMediaVaultManager.classifyAttachmentKind("extra.psd"));
+
+        File root = tmp.newFolder("full_pack");
+        writeFile(root, "Audio/01.tta", "tta-data");
+        writeFile(root, "Audio/01.lrc", "[00:01.00]Hello\n");
+        writeFile(root, "Booklet/01_cover.webp", "img");
+        writeFile(root, "Booklet/manual.pdf", "pdf");
+        writeFile(root, "Scripts/readme.nfo", "info");
+        writeFile(root, "Extras/nested_bonus.zip", "zip");
+        writeFile(root, "Extras/unknown.bin", "bin");
+        writeFile(root, ".rona_media_meta.json", "{}");
+        writeFile(root, "__MACOSX/._01_cover.webp", "junk");
+
+        assertEquals(1, KoraMediaVaultManager.collectMediaFilesSorted(root).size());
+        assertEquals(1, KoraMediaVaultManager.collectSubtitleFilesSorted(root).size());
+        List<File> attachments = KoraMediaVaultManager.collectAttachmentFilesSorted(root);
+        assertEquals(5, attachments.size());
+    }
+
+    @Test
+    public void parsesLrcSbvTtmlAndMatchesLrcToAudioTrack() throws Exception {
+        String lrc = "[ti:Track 01]\n"
+            + "[offset:500]\n"
+            + "[00:02.00][00:10.50]First and chorus line\n"
+            + "[00:05.25]Second <00:05.50>line\n"
+            + "[00:07.00]\n";
+        List<KoraMediaSubtitleBatchTranslator.SubtitleCue> lrcCues =
+            KoraMediaSubtitleBatchTranslator.parseSubtitleText(lrc, "track01.lrc");
+        assertEquals(3, lrcCues.size());
+        assertEquals(1500L, lrcCues.get(0).startMs);
+        assertEquals(4750L, lrcCues.get(0).endMs);
+        assertEquals("First and chorus line", lrcCues.get(0).text);
+        assertEquals(4750L, lrcCues.get(1).startMs);
+        assertEquals(6500L, lrcCues.get(1).endMs);
+        assertEquals("Second line", lrcCues.get(1).text);
+        assertEquals(10000L, lrcCues.get(2).startMs);
+        assertEquals("First and chorus line", lrcCues.get(2).text);
+
+        String sbv = "0:00:01.500,0:00:04.250\nHello from SBV\nLine two\n\n0:00:05.000,0:00:07.000\nNext cue\n";
+        List<KoraMediaSubtitleBatchTranslator.SubtitleCue> sbvCues =
+            KoraMediaSubtitleBatchTranslator.parseSubtitleText(sbv, "clip.sbv");
+        assertEquals(2, sbvCues.size());
+        assertEquals(1500L, sbvCues.get(0).startMs);
+        assertEquals(4250L, sbvCues.get(0).endMs);
+        assertEquals("Hello from SBV\nLine two", sbvCues.get(0).text);
+
+        String ttml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            + "<tt xmlns=\"http://www.w3.org/ns/ttml\"><body><div>\n"
+            + "<p begin=\"00:00:01.000\" end=\"00:00:03.500\">Hello &amp; welcome<br/>to TTML</p>\n"
+            + "<p begin=\"4.5s\" dur=\"2s\">Second &lt;cue&gt;</p>\n"
+            + "</div></body></tt>";
+        List<KoraMediaSubtitleBatchTranslator.SubtitleCue> ttmlCues =
+            KoraMediaSubtitleBatchTranslator.parseSubtitleText(ttml, "clip.ttml");
+        assertEquals(2, ttmlCues.size());
+        assertEquals(1000L, ttmlCues.get(0).startMs);
+        assertEquals(3500L, ttmlCues.get(0).endMs);
+        assertEquals("Hello & welcome\nto TTML", ttmlCues.get(0).text);
+        assertEquals(4500L, ttmlCues.get(1).startMs);
+        assertEquals(6500L, ttmlCues.get(1).endMs);
+        assertEquals("Second <cue>", ttmlCues.get(1).text);
+
+        // Verify .lrc matches audio file (.tta) with same stem
+        File root = tmp.newFolder("audio_lrc_match");
+        File audioFile = writeFile(root, "Voice/01_scene.tta", "audio-bytes");
+        File lrcFile = writeFile(root, "Voice/01_scene.lrc", lrc);
+        KoraMediaVaultManager.SubtitleMatchPlan plan = KoraMediaVaultManager.matchSubtitles(
+            root,
+            KoraMediaVaultManager.collectMediaFilesSorted(root),
+            KoraMediaVaultManager.collectSubtitleFilesSorted(root)
+        );
+        List<File> matched = plan.matchedByMediaCanonicalPath.get(audioFile.getCanonicalPath());
+        assertNotNull(matched);
+        assertEquals(1, matched.size());
+        assertEquals(lrcFile.getCanonicalPath(), matched.get(0).getCanonicalPath());
+    }
+
+    @Test
+    public void preservesSpecialCharactersAndUnicodeNfcNfdPathsAndRecoversCjkTextCharsets() throws Exception {
+        // RFC 3986 path segment round-trip: #, ?, %, +, space, [brackets], Hangul/Japanese
+        String trickySeg = "[Bonus #1] 100% Track + Ver? (한글 日本語).tta";
+        String encoded = KoraMediaVaultManager.encodeUrlPathSegment(trickySeg);
+        assertFalse(encoded.contains("#"));
+        assertFalse(encoded.contains("?"));
+        assertFalse(encoded.contains(" "));
+        assertFalse(encoded.contains("["));
+        assertFalse(encoded.contains("]"));
+        assertEquals(trickySeg, KoraMediaVaultManager.decodeUrlPathSegment(encoded));
+        // Literal '+' in raw path segment must NOT be mangled to space
+        assertEquals("a+b c", KoraMediaVaultManager.decodeUrlPathSegment("a+b%20c"));
+
+        // Special characters and NFC/NFD fallback resolution inside vault root
+        File root = tmp.newFolder("special_chars_pack");
+        String folderName = "[CD #1] Track + 100% 보너스";
+        String nfcFileName = "한글_가사_[01]+test%20#1.txt";
+        File created = writeFile(root, folderName + "/" + nfcFileName, "hello");
+        String nfdRel = java.text.Normalizer.normalize(folderName + "/" + nfcFileName, java.text.Normalizer.Form.NFD);
+        File resolved = KoraMediaVaultManager.resolveRelativeFileStrictlyInsideDir(root, nfdRel);
+        assertNotNull(resolved);
+        assertEquals(created.getCanonicalPath(), resolved.getCanonicalPath());
+
+        // Path traversal must be blocked
+        assertEquals(null, KoraMediaVaultManager.resolveRelativeFileStrictlyInsideDir(root, "../escape.txt"));
+
+        // CJK charset auto-detection: UTF-8, UTF-16LE, CP949, Shift-JIS
+        String krText = "안녕하세요 보이스팩 대본입니다. 오늘도 즐거운 하루 되세요.";
+        byte[] cp949Bytes = krText.getBytes(java.nio.charset.Charset.forName("x-windows-949"));
+        KoraMediaVaultManager.DecodedTextResult krRes =
+            KoraMediaVaultManager.decodeTextBytesWithCharsetInfo(cp949Bytes, "auto");
+        assertEquals("CP949", krRes.charset);
+        assertEquals(krText, krRes.text);
+
+        String jpText = "こんにちは、これはトラックの台本テキストです。よろしくおねがいします。";
+        byte[] sjisBytes = jpText.getBytes(java.nio.charset.Charset.forName("MS932"));
+        KoraMediaVaultManager.DecodedTextResult jpRes =
+            KoraMediaVaultManager.decodeTextBytesWithCharsetInfo(sjisBytes, "auto");
+        assertEquals("Shift-JIS", jpRes.charset);
+        assertEquals(jpText, jpRes.text);
+
+        byte[] utf16Bytes = ("\uFEFF" + krText).getBytes(java.nio.charset.StandardCharsets.UTF_16LE);
+        KoraMediaVaultManager.DecodedTextResult u16Res =
+            KoraMediaVaultManager.decodeTextBytesWithCharsetInfo(utf16Bytes, "auto");
+        assertEquals("UTF-16LE", u16Res.charset);
+        assertEquals(krText, u16Res.text);
+    }
 }

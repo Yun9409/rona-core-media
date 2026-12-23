@@ -46,6 +46,24 @@ public final class KoraMediaSubtitleBatchTranslator {
     private static final Pattern ASS_TIME = Pattern.compile(
         "(\\d{1,2}):(\\d{2}):(\\d{2})[.:](\\d{1,3})"
     );
+    private static final Pattern LRC_TIME_TAG = Pattern.compile(
+        "\\[\\s*(?:(\\d{1,2}):)?(\\d{1,3}):(\\d{2})(?:[.:](\\d{1,3}))?\\s*\\]"
+    );
+    private static final Pattern LRC_OFFSET_TAG = Pattern.compile(
+        "(?i)^\\[\\s*offset\\s*:\\s*([+-]?\\d+)\\s*\\]$"
+    );
+    private static final Pattern LRC_META_TAG = Pattern.compile(
+        "(?i)^\\[\\s*(?:ti|ar|al|au|by|re|ve|length|id|la)\\s*:.*\\]$"
+    );
+    private static final Pattern SBV_TIME_LINE = Pattern.compile(
+        "^\\s*(\\d{1,2}):(\\d{2}):(\\d{2})[.,](\\d{1,3})\\s*,\\s*(\\d{1,2}):(\\d{2}):(\\d{2})[.,](\\d{1,3})\\s*$"
+    );
+    private static final Pattern TTML_P_TAG = Pattern.compile(
+        "(?is)<(?:[a-z0-9_]+:)?p\\b([^>]*)>(.*?)</(?:[a-z0-9_]+:)?p>"
+    );
+    private static final Pattern XML_ATTR_PATTERN = Pattern.compile(
+        "([a-zA-Z0-9_:-]+)\\s*=\\s*[\"']([^\"']*)[\"']"
+    );
     private static final Pattern NUMBERED_LINE = Pattern.compile(
         "^\\s*(?:\\[(\\d{1,3})\\]|(\\d{1,3})[\\.)\\]:])\\s*(.*)$"
     );
@@ -691,7 +709,7 @@ public final class KoraMediaSubtitleBatchTranslator {
         return out;
     }
 
-    // ==================== Multi-format Subtitle Parsing (.srt / .vtt / .ass / .ssa) ====================
+    // ==================== Multi-format Subtitle Parsing (.srt / .vtt / .ass / .ssa / .lrc / .sbv / .ttml / .dfxp) ====================
 
     public static List<SubtitleCue> parseSubtitleFile(File file) {
         if (file == null || !file.isFile() || file.length() <= 0L) {
@@ -708,11 +726,266 @@ public final class KoraMediaSubtitleBatchTranslator {
     public static List<SubtitleCue> parseSubtitleText(String raw, String fileName) {
         if (raw == null || raw.trim().isEmpty()) return Collections.emptyList();
         String lower = fileName != null ? fileName.toLowerCase(Locale.ROOT) : "";
+        if (lower.endsWith(".lrc")) {
+            List<SubtitleCue> lrcCues = parseLrcText(raw);
+            if (!lrcCues.isEmpty()) return lrcCues;
+        }
+        if (lower.endsWith(".sbv")) {
+            List<SubtitleCue> sbvCues = parseSbvText(raw);
+            if (!sbvCues.isEmpty()) return sbvCues;
+        }
+        if (lower.endsWith(".ttml") || lower.endsWith(".dfxp") || raw.contains("<tt") || raw.contains("http://www.w3.org/ns/ttml")) {
+            List<SubtitleCue> ttmlCues = parseTtmlText(raw);
+            if (!ttmlCues.isEmpty()) return ttmlCues;
+        }
         if (lower.endsWith(".ass") || lower.endsWith(".ssa") || raw.contains("[Events]")) {
             List<SubtitleCue> assCues = parseAssText(raw);
             if (!assCues.isEmpty()) return assCues;
         }
-        return parseSrtOrVttText(raw);
+        List<SubtitleCue> srtVtt = parseSrtOrVttText(raw);
+        if (!srtVtt.isEmpty()) return srtVtt;
+        List<SubtitleCue> fallbackLrc = parseLrcText(raw);
+        if (!fallbackLrc.isEmpty()) return fallbackLrc;
+        return parseSbvText(raw);
+    }
+
+    /**
+     * Parses LRC synced lyrics/dialogue (`[mm:ss.xx]text`, multi-timestamp lines,
+     * `[offset:+/-ms]`, enhanced inline word tags `<mm:ss.xx>`, and empty clear-time markers).
+     */
+    public static List<SubtitleCue> parseLrcText(String raw) {
+        List<SubtitleCue> out = new ArrayList<>();
+        if (raw == null || raw.trim().isEmpty()) return out;
+        String normalized = raw.replace("\uFEFF", "").replace("\r\n", "\n").replace('\r', '\n');
+        String[] lines = normalized.split("\n");
+
+        long offsetMs = 0L;
+        List<long[]> rawTimes = new ArrayList<>();
+        List<String> rawTexts = new ArrayList<>();
+
+        for (String rawLine : lines) {
+            String trimmed = rawLine.trim();
+            if (trimmed.isEmpty()) continue;
+            Matcher offM = LRC_OFFSET_TAG.matcher(trimmed);
+            if (offM.matches()) {
+                try {
+                    offsetMs = Long.parseLong(offM.group(1));
+                } catch (NumberFormatException ignored) {}
+                continue;
+            }
+            if (LRC_META_TAG.matcher(trimmed).matches()) {
+                continue;
+            }
+            Matcher m = LRC_TIME_TAG.matcher(trimmed);
+            List<Long> lineTimes = new ArrayList<>();
+            int lastTagEnd = 0;
+            while (m.find()) {
+                long h = (m.group(1) != null && !m.group(1).isEmpty()) ? Long.parseLong(m.group(1)) : 0L;
+                long min = Long.parseLong(m.group(2));
+                long sec = Long.parseLong(m.group(3));
+                long ms = parseFractionalMs(m.group(4));
+                long totalMs = ((h * 3600L) + (min * 60L) + sec) * 1000L + ms;
+                lineTimes.add(totalMs);
+                lastTagEnd = m.end();
+            }
+            if (lineTimes.isEmpty()) continue;
+            String lyric = trimmed.substring(lastTagEnd)
+                .replaceAll("<\\d{1,2}:\\d{2}(?:[.:]\\d{1,3})?>", "")
+                .trim();
+            for (long ts : lineTimes) {
+                rawTimes.add(new long[] { ts, rawTimes.size() });
+                rawTexts.add(lyric);
+            }
+        }
+
+        if (rawTimes.isEmpty()) return out;
+
+        List<Integer> order = new ArrayList<>(rawTimes.size());
+        for (int i = 0; i < rawTimes.size(); i++) order.add(i);
+        Collections.sort(order, (a, b) -> {
+            int cmp = Long.compare(rawTimes.get(a)[0], rawTimes.get(b)[0]);
+            return cmp != 0 ? cmp : Long.compare(rawTimes.get(a)[1], rawTimes.get(b)[1]);
+        });
+
+        // Apply LRC offset (positive offset shifts lyrics earlier; clamp >= 0) and merge identical timestamps
+        List<Long> mergedStarts = new ArrayList<>();
+        List<String> mergedTexts = new ArrayList<>();
+        for (int idx : order) {
+            long startMs = Math.max(0L, rawTimes.get(idx)[0] - offsetMs);
+            String txt = rawTexts.get(idx);
+            if (!mergedStarts.isEmpty() && mergedStarts.get(mergedStarts.size() - 1) == startMs) {
+                int last = mergedTexts.size() - 1;
+                String prev = mergedTexts.get(last);
+                if (!txt.isEmpty()) {
+                    mergedTexts.set(last, prev.isEmpty() ? txt : (prev + "\n" + txt));
+                }
+            } else {
+                mergedStarts.add(startMs);
+                mergedTexts.add(txt);
+            }
+        }
+
+        for (int i = 0; i < mergedStarts.size(); i++) {
+            String text = mergedTexts.get(i);
+            if (text == null || text.trim().isEmpty()) {
+                // Empty LRC timestamp acts solely as the end-time boundary for the preceding line
+                continue;
+            }
+            long startMs = mergedStarts.get(i);
+            long endMs;
+            if (i + 1 < mergedStarts.size()) {
+                long nextStart = mergedStarts.get(i + 1);
+                String nextText = mergedTexts.get(i + 1);
+                if (nextStart > startMs) {
+                    boolean nextIsClearMarker = (nextText == null || nextText.trim().isEmpty());
+                    endMs = nextIsClearMarker
+                        ? nextStart
+                        : Math.min(nextStart, startMs + 12_000L);
+                } else {
+                    endMs = startMs + 5_000L;
+                }
+            } else {
+                endMs = startMs + 5_000L;
+            }
+            endMs = Math.max(startMs + 300L, endMs);
+            out.add(new SubtitleCue(startMs, endMs, text.trim()));
+        }
+        return out;
+    }
+
+    /**
+     * Parses YouTube SubViewer (`.sbv`) subtitles: `H:MM:SS.mmm,H:MM:SS.mmm` blocks.
+     */
+    public static List<SubtitleCue> parseSbvText(String raw) {
+        List<SubtitleCue> out = new ArrayList<>();
+        if (raw == null || raw.trim().isEmpty()) return out;
+        String normalized = raw.replace("\uFEFF", "").replace("\r\n", "\n").replace('\r', '\n');
+        String[] blocks = normalized.split("\n\\s*\n");
+        for (String block : blocks) {
+            String trimmed = block.trim();
+            if (trimmed.isEmpty()) continue;
+            String[] lines = trimmed.split("\n");
+            if (lines.length < 2) continue;
+            Matcher m = SBV_TIME_LINE.matcher(lines[0].trim());
+            if (!m.matches()) continue;
+            long startMs = parseSrtVttGroupMs(m.group(1), m.group(2), m.group(3), m.group(4));
+            long endMs = parseSrtVttGroupMs(m.group(5), m.group(6), m.group(7), m.group(8));
+            StringBuilder sb = new StringBuilder();
+            for (int i = 1; i < lines.length; i++) {
+                String t = lines[i].trim();
+                if (t.isEmpty()) continue;
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(t);
+            }
+            String text = sb.toString().trim();
+            if (!text.isEmpty()) {
+                out.add(new SubtitleCue(startMs, Math.max(startMs + 200L, endMs), text));
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Parses W3C TTML / DFXP XML subtitles (`<p begin="..." end="..."|dur="...">...</p>`).
+     */
+    public static List<SubtitleCue> parseTtmlText(String raw) {
+        List<SubtitleCue> out = new ArrayList<>();
+        if (raw == null || raw.trim().isEmpty()) return out;
+        String normalized = raw.replace("\uFEFF", "");
+        Matcher m = TTML_P_TAG.matcher(normalized);
+        while (m.find()) {
+            String attrs = m.group(1);
+            String body = m.group(2);
+            if (attrs == null || body == null) continue;
+            String beginAttr = null;
+            String endAttr = null;
+            String durAttr = null;
+            Matcher am = XML_ATTR_PATTERN.matcher(attrs);
+            while (am.find()) {
+                String k = am.group(1).toLowerCase(Locale.ROOT);
+                String v = am.group(2).trim();
+                if ("begin".equals(k)) beginAttr = v;
+                else if ("end".equals(k)) endAttr = v;
+                else if ("dur".equals(k)) durAttr = v;
+            }
+            long startMs = parseTtmlTimeMs(beginAttr);
+            if (startMs < 0L) continue;
+            long endMs = parseTtmlTimeMs(endAttr);
+            if (endMs < 0L && durAttr != null) {
+                long durMs = parseTtmlTimeMs(durAttr);
+                if (durMs > 0L) endMs = startMs + durMs;
+            }
+            if (endMs < startMs) {
+                endMs = startMs + 3_000L;
+            }
+            String clean = body
+                .replaceAll("(?i)<(?:[a-z0-9_]+:)?br\\s*/?>", "\n")
+                .replaceAll("<[^>]+>", "")
+                .replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'")
+                .replace("&#39;", "'")
+                .replace("&#10;", "\n")
+                .replace("&nbsp;", " ")
+                .replaceAll("[ \\t]+\\n", "\n")
+                .replaceAll("\\n[ \\t]+", "\n")
+                .trim();
+            if (!clean.isEmpty()) {
+                out.add(new SubtitleCue(startMs, Math.max(startMs + 200L, endMs), clean));
+            }
+        }
+        Collections.sort(out, (a, b) -> Long.compare(a.startMs, b.startMs));
+        return out;
+    }
+
+    private static long parseTtmlTimeMs(String expr) {
+        if (expr == null) return -1L;
+        String s = expr.trim().toLowerCase(Locale.ROOT);
+        if (s.isEmpty()) return -1L;
+        try {
+            if (s.endsWith("ms")) {
+                return Math.round(Double.parseDouble(s.substring(0, s.length() - 2).trim()));
+            }
+            if (s.endsWith("s")) {
+                return Math.round(Double.parseDouble(s.substring(0, s.length() - 1).trim()) * 1000.0);
+            }
+            if (s.endsWith("m")) {
+                return Math.round(Double.parseDouble(s.substring(0, s.length() - 1).trim()) * 60_000.0);
+            }
+            if (s.endsWith("h")) {
+                return Math.round(Double.parseDouble(s.substring(0, s.length() - 1).trim()) * 3_600_000.0);
+            }
+            if (s.endsWith("t")) {
+                // Default TTML tickRate = 10,000,000 ticks/sec
+                long ticks = Long.parseLong(s.substring(0, s.length() - 1).trim());
+                return ticks / 10_000L;
+            }
+            String[] parts = s.split(":");
+            if (parts.length == 3) {
+                long h = Long.parseLong(parts[0]);
+                long min = Long.parseLong(parts[1]);
+                double sec = Double.parseDouble(parts[2].replace(',', '.'));
+                return (long) Math.round(((h * 3600L) + (min * 60L)) * 1000L + sec * 1000.0);
+            }
+            if (parts.length == 4) {
+                // HH:MM:SS:FF (assume 30fps fallback)
+                long h = Long.parseLong(parts[0]);
+                long min = Long.parseLong(parts[1]);
+                long sec = Long.parseLong(parts[2]);
+                long frames = Long.parseLong(parts[3]);
+                return ((h * 3600L) + (min * 60L) + sec) * 1000L + Math.round((frames * 1000.0) / 30.0);
+            }
+        } catch (Throwable ignored) {}
+        return -1L;
+    }
+
+    private static long parseFractionalMs(String frac) {
+        if (frac == null || frac.isEmpty()) return 0L;
+        if (frac.length() == 1) return Long.parseLong(frac) * 100L;
+        if (frac.length() == 2) return Long.parseLong(frac) * 10L;
+        return Long.parseLong(frac.substring(0, 3));
     }
 
     public static List<SubtitleCue> parseSrtOrVttText(String raw) {
@@ -854,7 +1127,14 @@ public final class KoraMediaSubtitleBatchTranslator {
         MediaExtractor extractor = null;
         try {
             extractor = new MediaExtractor();
-            extractor.setDataSource(mediaFile.getAbsolutePath());
+            boolean opened = false;
+            try (java.io.FileInputStream fis = new java.io.FileInputStream(mediaFile)) {
+                extractor.setDataSource(fis.getFD());
+                opened = true;
+            } catch (Throwable ignored) {}
+            if (!opened) {
+                extractor.setDataSource(mediaFile.getAbsolutePath());
+            }
             int trackCount = extractor.getTrackCount();
             int chosenTrack = -1;
             String chosenMime = "";
@@ -1029,8 +1309,7 @@ public final class KoraMediaSubtitleBatchTranslator {
         for (File sf : subs) {
             if (sf == null || !sf.isFile() || sf.length() <= 0L) continue;
             String lower = sf.getName().toLowerCase(Locale.ROOT);
-            boolean isSupported = lower.endsWith(".srt") || lower.endsWith(".vtt") || lower.endsWith(".ass") || lower.endsWith(".ssa");
-            if (!isSupported) continue;
+            if (!KoraMediaVaultManager.isTranslatableSubtitleFile(lower)) continue;
             boolean isKoNamed = KoraMediaVaultManager.isKoreanSubtitleFileNamePublic(lower);
             if (isKoNamed && forceRetranslate) {
                 // Avoid re-translating already generated .ko.srt when original foreign subtitle exists
@@ -1038,8 +1317,10 @@ public final class KoraMediaSubtitleBatchTranslator {
             }
             int score = 0;
             if (lower.endsWith(".srt")) score += 30;
-            else if (lower.endsWith(".vtt")) score += 20;
-            else score += 10;
+            else if (lower.endsWith(".vtt")) score += 25;
+            else if (lower.endsWith(".ass") || lower.endsWith(".ssa")) score += 20;
+            else if (lower.endsWith(".lrc")) score += 18;
+            else score += 15;
             if (!isKoNamed) score += 50;
             if (score > bestScore) {
                 bestScore = score;

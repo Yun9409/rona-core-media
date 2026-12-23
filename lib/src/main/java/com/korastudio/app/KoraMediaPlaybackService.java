@@ -513,12 +513,7 @@ public class KoraMediaPlaybackService extends Service {
     }
 
     private static boolean isKoreanSrtFileName(String fileName) {
-        if (fileName == null) return false;
-        String lower = fileName.toLowerCase(Locale.ROOT);
-        return lower.endsWith(".ko.srt")
-            || lower.endsWith(".kor.srt")
-            || lower.endsWith(".kr.srt")
-            || lower.endsWith(".korean.srt");
+        return KoraMediaVaultManager.isKoreanSubtitleFileNamePublic(fileName);
     }
 
     private static boolean isLikelyKoreanSrt(File srtFile, List<KoraMediaSubtitleEngine.SrtCue> cues) {
@@ -812,34 +807,50 @@ public class KoraMediaPlaybackService extends Service {
 
     private static File findExistingSrtForTrack(QueueTrack track) {
         if (track == null || track.file == null) return null;
-        File koSrt = KoraMediaVaultManager.getKoSrtFileForMedia(track.file);
+        File resolvedMedia = KoraMediaVaultManager.resolveExistingFileWithUnicodeFallback(track.file);
+        File mediaRef = resolvedMedia != null ? resolvedMedia : track.file;
+        File koSrt = KoraMediaVaultManager.getKoSrtFileForMedia(mediaRef);
         if (koSrt != null && koSrt.isFile() && koSrt.length() > 0L) {
             return koSrt;
         }
-        File firstExternalSrt = null;
+        File bestExternal = null;
+        int bestScore = Integer.MIN_VALUE;
         if (track.externalSubtitles != null && !track.externalSubtitles.isEmpty()) {
             for (int i = 0; i < track.externalSubtitles.size(); i++) {
-                File sub = track.externalSubtitles.get(i);
+                File sub = KoraMediaVaultManager.resolveExistingFileWithUnicodeFallback(track.externalSubtitles.get(i));
                 if (sub == null || !sub.isFile() || sub.length() <= 0L) continue;
                 String lower = sub.getName().toLowerCase(Locale.ROOT);
-                if (!lower.endsWith(".srt")) continue;
-                if (isKoreanSrtFileName(lower)) {
-                    return sub;
-                }
-                if (firstExternalSrt == null) {
-                    firstExternalSrt = sub;
+                if (!KoraMediaVaultManager.isTranslatableSubtitleFile(lower)) continue;
+                boolean isKo = isKoreanSrtFileName(lower);
+                int score = isKo ? 100 : 0;
+                if (lower.endsWith(".srt")) score += 30;
+                else if (lower.endsWith(".lrc")) score += (track.isAudio ? 35 : 22);
+                else if (lower.endsWith(".vtt")) score += 25;
+                else if (lower.endsWith(".ass") || lower.endsWith(".ssa")) score += 20;
+                else score += 15;
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestExternal = sub;
                 }
             }
         }
-        File parent = track.file.getParentFile();
+        if (bestExternal != null && bestScore >= 100) {
+            return bestExternal;
+        }
+        File parent = mediaRef.getParentFile();
         if (parent != null) {
-            String base = KoraMediaVaultManager.stripExtension(track.file.getName());
-            File sameBaseSrt = new File(parent, base + ".srt");
-            if (sameBaseSrt.isFile() && sameBaseSrt.length() > 0L) {
-                return sameBaseSrt;
+            String base = KoraMediaVaultManager.stripExtension(mediaRef.getName());
+            String[] probeExts = track.isAudio
+                ? new String[] { ".lrc", ".srt", ".vtt", ".ass", ".ssa", ".sbv", ".ttml", ".dfxp" }
+                : new String[] { ".srt", ".vtt", ".lrc", ".ass", ".ssa", ".sbv", ".ttml", ".dfxp" };
+            for (String ext : probeExts) {
+                File cand = KoraMediaVaultManager.resolveChildEntryWithUnicodeFallback(parent, base + ext, false);
+                if (cand != null && cand.isFile() && cand.length() > 0L) {
+                    return cand;
+                }
             }
         }
-        return firstExternalSrt;
+        return bestExternal;
     }
 
     private static boolean isSameCanonicalFile(File a, File b) {
@@ -953,7 +964,9 @@ public class KoraMediaPlaybackService extends Service {
             target = sQueue.get(index);
             total = sQueue.size();
         }
-        if (target == null || target.file == null || !target.file.isFile()) return;
+        if (target == null || target.file == null) return;
+        File resolvedTrackFile = KoraMediaVaultManager.resolveExistingFileWithUnicodeFallback(target.file);
+        if (resolvedTrackFile == null || !resolvedTrackFile.isFile()) return;
 
         long resumeMs = overrideStartPosMs >= 0L ? overrideStartPosMs : target.initialResumeMs;
         sPendingSeekAfterStartMs = resumeMs > 1000L ? resumeMs : -1L;
@@ -964,8 +977,12 @@ public class KoraMediaPlaybackService extends Service {
             List<KoraMediaSubtitleEngine.SrtCue> parsedStaticCues = new ArrayList<>();
             if (existingSrt != null) {
                 try {
-                    String rawSrt = KoraMediaVaultManager.readUtf8File(existingSrt);
-                    parsedStaticCues = KoraMediaSubtitleEngine.parseSrtText(rawSrt);
+                    List<KoraMediaSubtitleBatchTranslator.SubtitleCue> parsed =
+                        KoraMediaSubtitleBatchTranslator.parseSubtitleFile(existingSrt);
+                    for (int i = 0; i < parsed.size(); i++) {
+                        KoraMediaSubtitleBatchTranslator.SubtitleCue c = parsed.get(i);
+                        parsedStaticCues.add(new KoraMediaSubtitleEngine.SrtCue(c.startMs, c.endMs, c.text));
+                    }
                 } catch (Throwable ignored) {
                     parsedStaticCues = new ArrayList<>();
                 }
@@ -983,22 +1000,31 @@ public class KoraMediaPlaybackService extends Service {
                 sActiveStaticSrtIsKorean = false;
             }
 
-            // Use filesystem path constructor (libvlc_media_new_path) so '#' / '?' / '%' / brackets
-            // and recovered CP949/Shift-JIS UTF-8 characters are converted safely in native vlc_path2uri.
-            Media media = new Media(sLibVlc, target.file.getAbsolutePath());
+            File canonicalMediaFile = resolvedTrackFile.getCanonicalFile();
+            Media media;
+            try {
+                // Native libvlc_media_new_path safely converts '#' / '?' / '%' / '+' / brackets / UTF-8
+                media = new Media(sLibVlc, canonicalMediaFile.getPath());
+            } catch (Throwable pathErr) {
+                media = new Media(sLibVlc, Uri.fromFile(canonicalMediaFile));
+            }
             media.setHWDecoderEnabled(true, false);
-            if (target.externalSubtitles != null && !target.externalSubtitles.isEmpty()) {
+            if (!target.isAudio && target.externalSubtitles != null && !target.externalSubtitles.isEmpty()) {
                 for (int si = 0; si < target.externalSubtitles.size(); si++) {
-                    File subFile = target.externalSubtitles.get(si);
+                    File subFile = KoraMediaVaultManager.resolveExistingFileWithUnicodeFallback(target.externalSubtitles.get(si));
                     if (subFile != null && subFile.isFile() && subFile.length() > 0L) {
                         if (useStaticSrt && isSameCanonicalFile(subFile, existingSrt)) {
+                            continue;
+                        }
+                        String subLower = subFile.getName().toLowerCase(Locale.ROOT);
+                        if (subLower.endsWith(".lrc")) {
                             continue;
                         }
                         try {
                             media.addSlave(new Media.Slave(
                                 Media.Slave.Type.Subtitle,
                                 si == 0 ? 4 : 2,
-                                Uri.fromFile(subFile).toString()
+                                Uri.fromFile(subFile.getCanonicalFile()).toString()
                             ));
                         } catch (Throwable ignored) {}
                     }
@@ -1009,11 +1035,12 @@ public class KoraMediaPlaybackService extends Service {
 
             if (sSubtitleEngine != null) {
                 if (useStaticSrt) {
-                    // Existing .srt found: display immediately without audio extraction, ASR, or auto-translation.
+                    // Existing subtitle/lyrics found: display immediately without audio extraction or ASR.
                     sSubtitleEngine.setEnabled(false);
+                    boolean isLrc = existingSrt.getName().toLowerCase(Locale.ROOT).endsWith(".lrc");
                     final String statusMsg = staticSrtIsKorean
-                        ? ("기존 SRT 자막 사용 · " + existingSrt.getName())
-                        : ("외국어 SRT 자막 사용 · 한국어 번역 가능");
+                        ? ((isLrc ? "가사·대사 표시 · " : "자막 표시 · ") + existingSrt.getName())
+                        : (isLrc ? "외국어 가사·대사 · 한국어 번역 가능" : "외국어 자막 · 한국어 번역 가능");
                     MAIN_HANDLER.post(() -> {
                         for (SessionObserver o : OBSERVERS) {
                             o.onSubtitleStatus(statusMsg, false, false);
@@ -1022,7 +1049,7 @@ public class KoraMediaPlaybackService extends Service {
                     });
                 } else {
                     sSubtitleEngine.setEnabled(sDesiredKoSubtitle);
-                    sSubtitleEngine.bindMediaFile(target.file, 0L);
+                    sSubtitleEngine.bindMediaFile(canonicalMediaFile, 0L);
                     if (resumeMs > 0L) {
                         sSubtitleEngine.notifySeek(resumeMs);
                     }

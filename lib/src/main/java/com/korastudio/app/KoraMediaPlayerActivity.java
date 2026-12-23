@@ -776,6 +776,8 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
         koSubtitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, subtitleFontSizeSp);
         koSubtitleView.setTypeface(Typeface.DEFAULT_BOLD);
         koSubtitleView.setGravity(Gravity.CENTER);
+        koSubtitleView.setMaxLines(4);
+        koSubtitleView.setLineSpacing(dp(2), 1.05f);
         koSubtitleView.setPadding(dp(18), dp(8), dp(18), dp(8));
         koSubtitleView.setShadowLayer(6f, 0f, 2f, Color.BLACK);
         koSubtitleView.setBackground(makeRoundedBg(Color.parseColor("#B80B0D13"), dp(12), 0, 0));
@@ -2235,8 +2237,10 @@ public class KoraMediaPlayerActivity extends AppCompatActivity implements KoraMe
     private void syncControlChips() {
         boolean hasStaticSrt = KoraMediaPlaybackService.hasActiveStaticSrt();
         boolean subOn = KoraMediaPlaybackService.isEffectiveSubtitleEnabled();
+        String staticSubName = KoraMediaPlaybackService.getActiveStaticSrtName().toLowerCase(Locale.ROOT);
+        boolean isLrcStatic = hasStaticSrt && staticSubName.endsWith(".lrc");
         subToggleChip.setText(hasStaticSrt
-            ? (subOn ? "SRT 자막 ON" : "SRT 자막 OFF")
+            ? (isLrcStatic ? (subOn ? "가사·대사 ON" : "가사·대사 OFF") : (subOn ? "자막 ON" : "자막 OFF"))
             : (subOn ? "한글자막 ON" : "한글자막 OFF"));
         setTextViewStartIcon(subToggleChip, R.drawable.ic_player_subtitles, 16, subOn ? COLOR_ICON_ACTIVE_BLUE : COLOR_ICON_DEFAULT);
         subToggleChip.setBackground(makeRoundedBg(
